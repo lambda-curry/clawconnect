@@ -183,11 +183,15 @@ cannot perform is the exact bug that mechanism exists to fix.
 
 ```bash
 pnpm install
-pnpm run ready                    # build + typecheck, all packages
-./node_modules/.bin/vp test       # full suite
-./node_modules/.bin/vp lint       # 7 pre-existing TS2322 in apps/chatgpt/src/widget/state.test.ts are baseline
-                                  # (collectFollowUpWakes' Map/Set literals; count last checked 2026-08-10)
+pnpm run ready                                   # build + typecheck, all packages
+./node_modules/.bin/vp test run --since-last-run # fast iteration during edits
+./node_modules/.bin/vp test run                  # full suite (always run before finishing)
+./node_modules/.bin/vp lint                      # type-aware lint + typecheck
 ```
+
+While iterating on edits, prefer `./node_modules/.bin/vp test run --since-last-run`
+(or `pnpm exec vp test run --since-last-run`) to skip unchanged tests, and always
+run the full `./node_modules/.bin/vp test run` suite before finishing.
 
 Assert behavior, not text. An earlier version of the hygiene test grepped the
 entrypoints for a class name; a refactor renamed the symbol and the check
