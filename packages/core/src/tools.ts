@@ -13,6 +13,7 @@ import type {
   Job,
   RunTaskResult,
   SessionInspectMode,
+  SubmitTaskOptions,
   SessionInspectResult,
   TaskPromptResult,
   TaskSummary,
@@ -29,15 +30,22 @@ function measurePayloadBytes(snapshot: unknown): number {
   return Buffer.byteLength(JSON.stringify(snapshot), "utf8");
 }
 
-export function runTask(pool: GatewayPool, input: TaskInput): RunTaskResult {
+export function runTask(
+  pool: GatewayPool,
+  input: TaskInput,
+  options?: SubmitTaskOptions,
+): RunTaskResult {
   const start = Date.now();
   const entry = pool.forAgent(input.agent);
-  const job = entry.sessions.submitTask({
-    task: input.task,
-    context: input.context,
-    sessionKey: input.sessionKey,
-    senderName: input.senderName,
-  });
+  const job = entry.sessions.submitTask(
+    {
+      task: input.task,
+      context: input.context,
+      sessionKey: input.sessionKey,
+      senderName: input.senderName,
+    },
+    options,
+  );
   pool.rememberJob(job.jobId, entry.agent.id);
   recordTelemetry({
     tool: "run_task",

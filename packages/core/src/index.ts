@@ -5,6 +5,7 @@ export { JsonFileJobStore } from "./job-store.ts";
 export type { JobStore, PersistedJob } from "./job-store.ts";
 export { JsonFileAttachmentStore } from "./attachment-store.ts";
 export type { AttachmentStore } from "./attachment-store.ts";
+export { preserveUnreadableFile } from "./store-health.ts";
 export type { StoreDegradation, StoreDegradationSink, StoreKind } from "./store-health.ts";
 export {
   AgentSessionRuntimeRegistry,
@@ -87,6 +88,7 @@ export {
 } from "./tools.ts";
 export { buildCapabilities, GET_TOKEN_HINT } from "./capability.ts";
 export type {
+  CallContext,
   Capability,
   CapabilityContext,
   CapabilityResult,
@@ -128,6 +130,7 @@ export type {
   JobPrompt,
   JobSnapshot,
   JobStatus,
+  LiveCompletion,
   LogEntry,
   NextAction,
   ResultSource,
@@ -135,6 +138,8 @@ export type {
   SessionAttachmentState,
   SessionInspectMode,
   SessionInspectResult,
+  SessionPathCounts,
+  SubmitTaskOptions,
   TaskInput,
   TaskSummary,
   TaskStatus,

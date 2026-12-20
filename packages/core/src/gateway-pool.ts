@@ -111,6 +111,14 @@ export class GatewayPool {
     return [...this.degradations];
   }
 
+  /**
+   * The sink for stores the pool does not own itself (the task-event replay
+   * snapshots), so every degradation reaches the same `degradedStores`.
+   */
+  reportDegradation(degradation: StoreDegradation): void {
+    this.degradations.push(degradation);
+  }
+
   list(): AgentEntry[] {
     return [...this.registry.agents];
   }

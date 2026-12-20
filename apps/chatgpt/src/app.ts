@@ -1,3 +1,4 @@
+import { createHmac, randomBytes } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { dirname, join } from "node:path";
@@ -25,6 +26,7 @@ import {
 } from "./ui-meta.js";
 
 import { streamResponseBody } from "./http-stream.js";
+import { TaskEventsHub, type TaskEventsOptions } from "./task-events.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 // scripts/build-widget.mjs always writes to <package root>/dist/widget.html.
@@ -50,11 +52,19 @@ export interface CreateAppOptions {
    * unknown_runtime result rather than failing the task.
    */
   agentSessionRuntimes?: AgentSessionRuntimeRegistry;
+  /**
+   * Opt-in pilot: push-only `task.completed` events (see task-events.ts) for
+   * an explicit allowlist of (personal-token principal, agent) grants.
+   * Omitted — the default, and what the shipped binary passes — no request
+   * is served Events and every submission keeps transcript recovery.
+   */
+  taskEvents?: TaskEventsOptions;
 }
 
 export interface App {
   requestListener: (req: IncomingMessage, res: ServerResponse) => Promise<void>;
   pool: GatewayPool;
+  taskEvents?: TaskEventsHub;
 }
 
 /**
@@ -236,6 +246,35 @@ export function createApp(registry: AgentRegistry, opts: CreateAppOptions = {}):
   const PUBLIC_MCP_PASS = process.env.PUBLIC_MCP_PASS ?? "";
 
   /**
+   * An opaque, per-process id for one personal token: what a subscription
+   * binds to instead of the principal's name, so rotating a token out ends
+   * the streams it opened even when the name lives on under another token.
+   * Keyed HMAC, so the id cannot be checked against a guessed token, and it
+   * never leaves the process; the token itself is never stored or logged.
+   */
+  const CREDENTIAL_KEY = randomBytes(32);
+  const credentialIdOf = (token: string) =>
+    createHmac("sha256", CREDENTIAL_KEY).update(token).digest("base64url");
+
+  const taskEvents = opts.taskEvents
+    ? new TaskEventsHub(
+        registry,
+        opts.taskEvents,
+        {
+          isActive: (principal, credentialId) => {
+            for (const [token, name] of getUserTokens()) {
+              if (name === principal && credentialIdOf(token) === credentialId) return true;
+            }
+            return false;
+          },
+          hasAny: (principal) => [...getUserTokens().values()].includes(principal),
+        },
+        // An unreadable replay snapshot reaches get_connection_info's degradedStores.
+        (degradation) => pool.reportDegradation(degradation),
+      )
+    : undefined;
+
+  /**
    * Personal tokens: MCP_USER_TOKENS="Name:tok1,Other:tok2,...". A personal
    * token both authenticates the request and identifies the person — identity
    * derives from the credential, not from a spoofable query param — so the
@@ -327,11 +366,13 @@ export function createApp(registry: AgentRegistry, opts: CreateAppOptions = {}):
     if (!MCP_USER_TOKENS_FILE) return fileTokenCache;
     try {
       if (!existsSync(MCP_USER_TOKENS_FILE)) {
-        if (fileTokenMtimeMs !== null || fileTokenCache.size > 0) {
+        const hadFileTokens = fileTokenMtimeMs !== null || fileTokenCache.size > 0;
+        if (hadFileTokens) {
           console.warn(`[mcp] token file disappeared: ${MCP_USER_TOKENS_FILE}`);
         }
         fileTokenMtimeMs = null;
         fileTokenCache = new Map();
+        if (hadFileTokens && taskEvents) queueMicrotask(() => taskEvents.revalidate());
         return fileTokenCache;
       }
       const mtimeMs = statSync(MCP_USER_TOKENS_FILE).mtimeMs;
@@ -341,6 +382,8 @@ export function createApp(registry: AgentRegistry, opts: CreateAppOptions = {}):
         MCP_USER_TOKENS_FILE,
       );
       fileTokenMtimeMs = mtimeMs;
+      // The credential set changed: end any stream a withdrawn token opened.
+      if (taskEvents) queueMicrotask(() => taskEvents.revalidate());
       console.log(
         `[mcp] runtime personal tokens loaded for: ${[...fileTokenCache.values()].join(", ") || "(none)"}`,
       );
@@ -362,34 +405,40 @@ export function createApp(registry: AgentRegistry, opts: CreateAppOptions = {}):
   /**
    * Resolve the caller's identity from the supplied credential (?pass=<v> or
    * Authorization: Bearer <v>). Returns:
-   *   { user: "<name>" }                — personal token matched
+   *   { user: "<name>" }                — personal token matched (with its credentialId)
    *   { user: null, legacy: true }      — legacy shared pass matched
    *   { user: null }                    — no auth configured at all (open mode)
    *   null                              — credential missing or wrong → 403
    */
-  function resolveIdentity(url: URL, req: IncomingMessage): Identity | null {
+  function resolveIdentity(
+    url: URL,
+    req: IncomingMessage,
+  ): { identity: Identity; credentialId?: string } | null {
     const userTokens = getUserTokens();
-    if (!PUBLIC_MCP_PASS && userTokens.size === 0) return { user: null }; // no gate configured
+    if (!PUBLIC_MCP_PASS && userTokens.size === 0) return { identity: { user: null } }; // no gate configured
     const fromQuery = url.searchParams.get("pass");
     const auth = req.headers.authorization ?? (req.headers["authorization"] as string | undefined);
     const fromHeader = auth?.match(/^Bearer\s+(.+)$/i)?.[1]?.trim();
     for (const supplied of [fromQuery, fromHeader]) {
       if (!supplied) continue;
       const name = userTokens.get(supplied);
-      if (name) return { user: name };
-      if (PUBLIC_MCP_PASS && supplied === PUBLIC_MCP_PASS) return { user: null, legacy: true };
+      if (name) return { identity: { user: name }, credentialId: credentialIdOf(supplied) };
+      if (PUBLIC_MCP_PASS && supplied === PUBLIC_MCP_PASS) {
+        return { identity: { user: null, legacy: true } };
+      }
     }
     return null;
   }
 
-  function authInfoFor(identity: Identity): AuthInfo {
+  function authInfoFor(caller: { identity: Identity; credentialId?: string }): AuthInfo {
+    const { identity, credentialId } = caller;
     return {
       // Authentication is complete before the SDK entry runs. Do not copy a
       // caller's bearer secret into handler context.
       token: "validated-by-clawconnect",
       clientId: identity.user ?? (identity.legacy ? "legacy-shared-token" : "anonymous"),
       scopes: [],
-      extra: { identity },
+      extra: { identity, ...(credentialId ? { credentialId } : {}) },
     };
   }
 
@@ -440,7 +489,10 @@ export function createApp(registry: AgentRegistry, opts: CreateAppOptions = {}):
       : new URL("http://localhost/mcp");
     const scope = resolveScope(requestUrl);
     const identity = (ctx.authInfo?.extra?.identity as Identity | undefined) ?? { user: null };
+    const credentialId = ctx.authInfo?.extra?.credentialId as string | undefined;
     const extensions = buildExtensionsCapability(WIDGET_ENABLED);
+    const eventsRequest = { era: ctx.era, identity, credentialId, url: requestUrl };
+    const events = taskEvents?.extensionFor(eventsRequest);
 
     const server = new McpServer(
       {
@@ -451,6 +503,7 @@ export function createApp(registry: AgentRegistry, opts: CreateAppOptions = {}):
         capabilities: { resources: {}, ...(extensions ? { extensions: extensions as never } : {}) },
         instructions:
           "Use run_task to delegate work, then check_task until continuePolling is false.",
+        ...(events ? { extensions: [events] } : {}),
       },
     );
 
@@ -479,6 +532,15 @@ export function createApp(registry: AgentRegistry, opts: CreateAppOptions = {}):
               return header ? { version: header } : {};
             })()),
       }),
+      ...(taskEvents
+        ? {
+            liveOnlyFor: (agent, call) =>
+              taskEvents.liveOnlyFor(
+                { ...eventsRequest, clientExtensions: call.clientExtensions ?? [] },
+                agent,
+              ),
+          }
+        : {}),
     });
 
     for (const capability of capabilities) {
@@ -551,8 +613,8 @@ export function createApp(registry: AgentRegistry, opts: CreateAppOptions = {}):
 
       // Auth gate — reject /mcp requests without a valid personal token or the
       // legacy shared pass, before anything reaches the SDK.
-      const identity = resolveIdentity(reqUrl, req);
-      if (!identity) {
+      const caller = resolveIdentity(reqUrl, req);
+      if (!caller) {
         res.writeHead(403, { "Content-Type": "application/json" });
         res.end(
           JSON.stringify({
@@ -586,7 +648,7 @@ export function createApp(registry: AgentRegistry, opts: CreateAppOptions = {}):
 
       console.log(`[mcp] ${req.method} method=${String(req.headers["mcp-method"] ?? "unknown")}`);
 
-      const webResponse = await mcpHandler.fetch(webRequest, { authInfo: authInfoFor(identity) });
+      const webResponse = await mcpHandler.fetch(webRequest, { authInfo: authInfoFor(caller) });
       const headers = Object.fromEntries(webResponse.headers.entries());
       res.writeHead(webResponse.status, { ...corsHeaders(req), ...headers });
       await streamResponseBody(webResponse.body, res).catch((error: unknown) => {
@@ -609,5 +671,5 @@ export function createApp(registry: AgentRegistry, opts: CreateAppOptions = {}):
     });
   }
 
-  return { requestListener, pool };
+  return { requestListener, pool, ...(taskEvents ? { taskEvents } : {}) };
 }

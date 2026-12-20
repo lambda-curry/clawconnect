@@ -1,4 +1,4 @@
-import { McpServer, fromJsonSchema } from "@modelcontextprotocol/server";
+import { CLIENT_CAPABILITIES_META_KEY, McpServer, fromJsonSchema } from "@modelcontextprotocol/server";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/server/validators/ajv";
 import {
   GatewayPool,
@@ -237,6 +237,17 @@ const schemaValidators = new WeakMap<McpServer, AjvJsonSchemaValidator>();
  * forgetting to copy one, which is exactly how three copies of those checks
  * came to exist.
  */
+/**
+ * The extension ids a 2026-07-28 client declared in this request's own
+ * `_meta` capabilities envelope. Legacy-era requests carry no envelope and
+ * declare nothing.
+ */
+function declaredExtensions(envelope: Record<string, unknown> | undefined): string[] {
+  const caps = envelope?.[CLIENT_CAPABILITIES_META_KEY] as { extensions?: unknown } | undefined;
+  const extensions = caps?.extensions;
+  return extensions && typeof extensions === "object" ? Object.keys(extensions) : [];
+}
+
 export function registerCapability(
   server: McpServer,
   capability: Capability,
@@ -265,9 +276,13 @@ export function registerCapability(
       annotations: capability.annotations,
       ...(opts.meta ? { _meta: opts.meta } : {}),
     },
-    async (args: Record<string, unknown>, ctx: { mcpReq?: { signal?: AbortSignal } }) => {
+    async (
+      args: Record<string, unknown>,
+      ctx: { mcpReq?: { signal?: AbortSignal; envelope?: Record<string, unknown> } },
+    ) => {
       const result: CapabilityResult = await capability.handler(args ?? {}, {
         signal: ctx?.mcpReq?.signal,
+        clientExtensions: declaredExtensions(ctx?.mcpReq?.envelope),
       });
       const text =
         opts.renderText?.(result.structuredContent) ??
