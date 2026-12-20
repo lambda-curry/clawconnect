@@ -26,7 +26,9 @@
   "devDependencies": {
     "@modelcontextprotocol/client": "catalog:",
     "@types/node": "catalog:",
+    "@types/ws": "^8.18.1",
     "tsx": "^4.7.1",
-    "typescript": "catalog:"
+    "typescript": "catalog:",
+    "ws": "^8.20.0"
   }
 }

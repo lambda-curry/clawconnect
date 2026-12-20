@@ -6,6 +6,7 @@ import { join } from "node:path";
 import WebSocket from "ws";
 import {
   NO_SUMMARY_SENTINEL,
+  ObservationStoppedError,
   ParentObservationTimeoutError,
   type GatewayConfig,
   type GatewayEvent,
@@ -1471,6 +1472,17 @@ export class OpenClawGateway {
    * and a dropped terminal `chat` event leaves this promise hanging until
    * `timeoutMs` — which is what pins a finished job in `running`. Everything
    * seen before the runId is known is buffered and replayed against it.
+   *
+   * `liveOnly` reads nothing but this socket's live frames: no transcript
+   * subscription, and only the `final` frame's own text counts as the
+   * answer. A final with no text resolves the sentinel — never the deltas,
+   * assistant stream, or `message` tool args held so far, which are partial
+   * by construction — and never reads `chat.history` for the text.
+   *
+   * `signal` ends the observation: aborting it detaches every listener this
+   * call registered and rejects with ObservationStoppedError. The caller
+   * aborts once the job is terminal by other means (a confirmed cancel), so
+   * nothing stays subscribed until `timeoutMs` for a run nobody awaits.
    */
   async chat(
     sessionKey: string,
@@ -1479,6 +1491,7 @@ export class OpenClawGateway {
     onEvent?: (entry: GatewayEvent) => void,
     onRunId?: (runId: string) => void,
     onTranscriptState?: (update: TranscriptTransportUpdate) => void,
+    options: { liveOnly?: boolean; signal?: AbortSignal } = {},
   ): Promise<string> {
     try {
       await this.connect();
@@ -1489,11 +1502,9 @@ export class OpenClawGateway {
       );
     }
 
-    const stopThisTranscriptWatch = await this.startTranscriptWatch(
-      sessionKey,
-      onEvent,
-      onTranscriptState,
-    );
+    const stopThisTranscriptWatch = options.liveOnly
+      ? () => {}
+      : await this.startTranscriptWatch(sessionKey, onEvent, onTranscriptState);
 
     const idempotencyKey = randomUUID();
 
@@ -1549,7 +1560,14 @@ export class OpenClawGateway {
         this.streamCloseListeners.delete(onStreamClosed);
         this.subscribers.delete(subId);
         this.subscribers.delete(agentSubId);
+        options.signal?.removeEventListener("abort", onObservationStopped);
         if (stopTranscript) stopThisTranscriptWatch();
+      };
+
+      const onObservationStopped = () => {
+        if (settled) return;
+        cleanup();
+        reject(new ObservationStoppedError());
       };
 
       /**
@@ -1637,8 +1655,14 @@ export class OpenClawGateway {
           // the agent used the `message` tool, the model's own final assistant
           // text is typically a short ack ("Sent the packet inline through
           // chat.") and the real body lives in the tool args.
-          const liveText = extractText(blocks) || accumulated || agentStreamText;
-          if (messageToolReply) {
+          const finalText = extractText(blocks);
+          const liveText = finalText || accumulated || agentStreamText;
+          if (options.liveOnly && !finalText) {
+            // Live-only has no recovery behind it, so held partial text
+            // would be published as the completed answer. Fail closed.
+            cleanup();
+            resolve(NO_SUMMARY_SENTINEL);
+          } else if (messageToolReply) {
             cleanup();
             logDebug(
               `[openclaw-gateway] preferring captured \`message\` tool reply ` +
@@ -1736,6 +1760,12 @@ export class OpenClawGateway {
         }
         handleChatEvent(frame.payload as ChatEventPayload);
       });
+
+      if (options.signal?.aborted) {
+        onObservationStopped();
+        return;
+      }
+      options.signal?.addEventListener("abort", onObservationStopped, { once: true });
 
       this.sendChatWithRetry(sessionKey, message, idempotencyKey).then(
         (sendResult) => {

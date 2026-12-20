@@ -43,6 +43,8 @@ import {
   type NextAction,
   type ResultSource,
   type SessionAttachmentState,
+  type SessionPathCounts,
+  type SubmitTaskOptions,
   type TaskInput,
   type TaskUpstreamState,
   type TranscriptTransportUpdate,
@@ -466,6 +468,22 @@ export class SessionManager {
    * docs/architecture/2026-08-02-managed-fleet-attachment-plan.md.
    */
   private attachments = new Map<string, SessionAttachmentState>();
+  /** Jobs submitted live-only: no recovery path may adopt them. See SubmitTaskOptions. */
+  private liveOnlyJobs = new Set<string>();
+  /**
+   * Per-job handle on the pending chat() observation. Aborted when a job
+   * turns terminal without chat() settling (a cancel), so the gateway drops
+   * its listeners now rather than at the observation timeout.
+   */
+  private observations = new Map<string, AbortController>();
+  private readonly paths: SessionPathCounts = {
+    watchdogArmed: 0,
+    reconcileRounds: 0,
+    transcriptRecoveries: 0,
+    restartRecoveries: 0,
+    terminalRechecks: 0,
+    waitForJobCalls: 0,
+  };
   /**
    * Source of the monotonic write token stamped on every runtime observation.
    * A dispatch takes one BEFORE calling out; the write-back refuses anything
@@ -524,6 +542,8 @@ export class SessionManager {
     this.recheckSettled.delete(job.jobId);
     this.cancelRequested.delete(job.jobId);
     this.cancelInFlight.delete(job.jobId);
+    this.liveOnlyJobs.delete(job.jobId);
+    this.stopObserving(job.jobId);
     const history = this.jobHistoryBySession.get(job.sessionKey)?.filter((id) => id !== job.jobId);
     if (history?.length) this.jobHistoryBySession.set(job.sessionKey, history);
     else this.jobHistoryBySession.delete(job.sessionKey);
@@ -601,6 +621,7 @@ export class SessionManager {
   private rehydrateFromStore(store: JobStore): void {
     for (const pj of store.load()) {
       if (this.jobs.has(pj.jobId)) continue;
+      this.paths.restartRecoveries += 1;
       const artifacts = emptyArtifacts();
       const job: Job = {
         jobId: pj.jobId,
@@ -704,7 +725,9 @@ export class SessionManager {
     this.sweepRetention();
     if (!this.store) return;
     const active: PersistedJob[] = [...this.jobs.values()]
-      .filter((j) => j.status === "running")
+      // A live-only job has no recovery to resume after a restart, so it is
+      // never written where rehydrateFromStore would adopt it.
+      .filter((j) => j.status === "running" && !this.liveOnlyJobs.has(j.jobId))
       .map((j) => ({
         jobId: j.jobId,
         sessionKey: j.sessionKey,
@@ -734,6 +757,10 @@ export class SessionManager {
   // (mission requirement 4) means structurally, not just by convention.
 
   /** True when a host registered callbacks for `runtimeId`. Wiring assertion only — it exposes no sessions. */
+  pathCounts(): SessionPathCounts {
+    return { ...this.paths };
+  }
+
   hasAgentSessionRuntime(runtimeId: string): boolean {
     return this.runtimes?.has(runtimeId) === true;
   }
@@ -1514,7 +1541,7 @@ export class SessionManager {
     return job;
   }
 
-  submitTask(input: TaskInput): Job {
+  submitTask(input: TaskInput, options: SubmitTaskOptions = {}): Job {
     this.sweepRetention();
     const { sessionKey, migratedFromLegacy } = resolveSessionKey(input.sessionKey, this.agentId);
 
@@ -1594,6 +1621,10 @@ export class SessionManager {
         text: `Migrated legacy ChatGPT session to new thread: ${sessionKey}`,
       });
     }
+    const liveOnly = options.liveOnly;
+    if (liveOnly) this.liveOnlyJobs.add(jobId);
+    const observation = new AbortController();
+    this.observations.set(jobId, observation);
     this.jobs.set(jobId, job);
     this.latestJobBySession.set(sessionKey, jobId);
     const history = this.jobHistoryBySession.get(sessionKey) ?? [];
@@ -1689,9 +1720,11 @@ export class SessionManager {
             });
           }
         },
+        liveOnly ? { liveOnly: true, signal: observation.signal } : { signal: observation.signal },
       )
       .then(
         (reply) => {
+          this.settleObservation(jobId, observation);
           if (!this.jobs.has(jobId)) return;
           // chat() settled: the live stream answered for itself, so the quiet
           // watchdog has nothing left to reconcile.
@@ -1743,6 +1776,14 @@ export class SessionManager {
             return;
           }
           job.lastEventAt = Date.now();
+          if (noSummary && liveOnly) {
+            this.failLiveOnly(
+              job,
+              "The live stream ended without final text, and this task was submitted live-only, so no transcript recovery follows.",
+              "live-only-no-final",
+            );
+            return;
+          }
           if (noSummary) {
             // Don't mark the job terminal yet — on long / compaction-heavy
             // runs the agent's real final answer can land minutes after the
@@ -1770,8 +1811,18 @@ export class SessionManager {
           logDebug(
             `[job ${jobId}] ${job.status}, ${reply.length} chars, ${artifacts.filesChanged.length} files`,
           );
+          if (liveOnly) {
+            try {
+              liveOnly.onCompleted({ taskId: jobId, sessionKey });
+            } catch (err) {
+              logDebug(
+                `[job ${jobId}] live completion observer threw: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+          }
         },
         (err) => {
+          this.settleObservation(jobId, observation);
           if (!this.jobs.has(jobId)) return;
           this.clearReconciler(jobId);
           // A job reconciliation already finished keeps its outcome: chat()
@@ -1785,6 +1836,14 @@ export class SessionManager {
             return;
           }
           job.lastEventAt = Date.now();
+          if (liveOnly && isParentObservationTimeout(err)) {
+            this.failLiveOnly(
+              job,
+              "The live observation window elapsed before a final event, and this task was submitted live-only, so no transcript recovery follows.",
+              "live-only-observation-timeout",
+            );
+            return;
+          }
           if (isParentObservationTimeout(err)) {
             // The parent's observation window elapsed. Nothing aborted the
             // run — openclaw is very likely still executing it, and on real
@@ -1829,9 +1888,31 @@ export class SessionManager {
         },
       );
 
-    this.scheduleReconcile(job, RECONCILE_QUIET_MS);
+    if (!liveOnly) this.scheduleReconcile(job, RECONCILE_QUIET_MS);
 
     return job;
+  }
+
+  private failLiveOnly(job: Job, message: string, terminalReason: string): void {
+    this.setOutcome(job, "error", undefined, message, {
+      resultSource: "parent",
+      terminalReason,
+      errorInfo: {
+        category: "unknown",
+        message: terminalReason,
+        suggestedRecovery:
+          "The run's outcome was not observed live. Inspect the session upstream before re-submitting.",
+      },
+    });
+    this.sessions.set(job.sessionKey, {
+      sessionKey: job.sessionKey,
+      lastJobId: job.jobId,
+      lastSummary: message,
+      artifacts: job.artifacts,
+      recommendedNextStep: deriveNextStep(job.artifacts, "error"),
+    });
+    this.persistActiveJobs();
+    logDebug(`[job ${job.jobId}] live-only: ${terminalReason}`);
   }
 
   /**
@@ -1904,6 +1985,7 @@ export class SessionManager {
    */
   private scheduleReconcile(job: Job, delayMs: number): void {
     if (job.status !== "running") return;
+    this.paths.watchdogArmed += 1;
     // The round is fire-and-forget, so an unexpected throw inside it would
     // surface as an unhandledRejection and take the connector down — losing
     // the whole in-memory jobs map. Contain it: drop the watchdog for this
@@ -1960,6 +2042,15 @@ export class SessionManager {
     }
   }
 
+  private settleObservation(jobId: string, observation: AbortController): void {
+    if (this.observations.get(jobId) === observation) this.observations.delete(jobId);
+  }
+
+  private stopObserving(jobId: string): void {
+    this.observations.get(jobId)?.abort();
+    this.observations.delete(jobId);
+  }
+
   private clearReconciler(jobId: string): void {
     this.upstreamRunIds.delete(jobId);
     const state = this.reconcilers.get(jobId);
@@ -1978,6 +2069,8 @@ export class SessionManager {
     if (job.status !== "running") return;
     this.cancelRequested.delete(job.jobId);
     this.clearReconciler(job.jobId);
+    // Terminal now either way; a pending chat() has no one left to tell.
+    this.stopObserving(job.jobId);
     job.lastEventAt = Date.now();
     if (upstreamAborted) {
       this.setOutcome(job, "cancelled", undefined, undefined, {
@@ -2044,6 +2137,7 @@ export class SessionManager {
    * confirms it.
    */
   private async reconcileQuietRun(job: Job): Promise<void> {
+    this.paths.reconcileRounds += 1;
     // Captured before anything can await: this object's identity is what
     // proves, later on, that we still own the job.
     const owner = this.reconcilers.get(job.jobId);
@@ -2292,6 +2386,7 @@ export class SessionManager {
     artifacts: Job["artifacts"],
     reason: JobRecoveryState["reason"] = "no_live_final_text",
   ): void {
+    this.paths.transcriptRecoveries += 1;
     const intervalMs = 10_000;
     // The poll auto-extends while the transcript is being actively written —
     // there's no fixed window. The two natural exits are stability (the run
@@ -2751,6 +2846,7 @@ export class SessionManager {
    * gives multiple chances over time.
    */
   private async maybeRecoverTerminalJob(job: Job): Promise<void> {
+    this.paths.terminalRechecks += 1;
     // Only the session's current job may read the session's transcript.
     // Reconciliation ends jobs whose live stream was abandoned, which frees
     // the session for new work — so unlike before, a terminal job can now be
@@ -3036,6 +3132,7 @@ export class SessionManager {
     waitMs?: number,
     signal?: AbortSignal,
   ): Promise<Job | undefined> {
+    this.paths.waitForJobCalls += 1;
     const job = this.resolveJob(jobId, sessionKey);
     if (!job) {
       logDebug(
@@ -3054,10 +3151,13 @@ export class SessionManager {
       // Provisional outcomes are included: a reconciled `completed` was
       // inferred from a transcript read, not from a terminal event, so it
       // stays eligible for re-reading until a poll confirms it.
+      // A live-only job's outcome is final: its failures are deliberate and
+      // its transcript is never consulted.
       if (
-        job.status === "completed_no_summary" ||
-        job.status === "error" ||
-        (this.provisionalOutcomes.has(job.jobId) && !this.recheckSettled.has(job.jobId))
+        !this.liveOnlyJobs.has(job.jobId) &&
+        (job.status === "completed_no_summary" ||
+          job.status === "error" ||
+          (this.provisionalOutcomes.has(job.jobId) && !this.recheckSettled.has(job.jobId)))
       ) {
         await this.maybeRecoverTerminalJob(job);
       }

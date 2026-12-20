@@ -396,6 +396,17 @@ export class ParentObservationTimeoutError extends Error {
 }
 
 /**
+ * chat() rejects with this when its caller stopped observing the run (the
+ * job became terminal another way). It carries no verdict about the run.
+ */
+export class ObservationStoppedError extends Error {
+  constructor() {
+    super("Live observation stopped by the caller");
+    this.name = "ObservationStoppedError";
+  }
+}
+
+/**
  * `instanceof` alone would miss an error crossing a module-instance boundary
  * (two copies of this module in one process, structured-cloned rejections),
  * and the class carries a stable `name` precisely so the check can fall back
@@ -594,6 +605,40 @@ export type TaskInput = {
    */
   senderName?: string;
 };
+
+/** A live-only submission's one successful terminal outcome. */
+export interface LiveCompletion {
+  taskId: string;
+  sessionKey: string;
+}
+
+/**
+ * Internal submission options — never a tool argument.
+ *
+ * `liveOnly` observes the run over the live gateway stream and nothing else:
+ * no transcript subscription, no quiet watchdog, no reconciliation, no
+ * transcript or lazy recovery, and no job-store record for restart recovery
+ * to pick up. A run that ends without live final text, outlives the
+ * observation window, or loses its connection fails closed as `error`.
+ * `onCompleted` runs exactly once, and only for a live final with text.
+ */
+export interface SubmitTaskOptions {
+  liveOnly?: { onCompleted: (completion: LiveCompletion) => void };
+}
+
+/**
+ * How often SessionManager entered each path that reads upstream state on
+ * its own initiative rather than in reaction to a live event. Counted at the
+ * entry of each path, so a path that starts and then bails still counts.
+ */
+export interface SessionPathCounts {
+  watchdogArmed: number;
+  reconcileRounds: number;
+  transcriptRecoveries: number;
+  restartRecoveries: number;
+  terminalRechecks: number;
+  waitForJobCalls: number;
+}
 
 // ── Gateway config ─────────────���────────────────────────────────────────────
 

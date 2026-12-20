@@ -24,7 +24,7 @@ import {
   listTasks,
   runTask,
 } from "./tools.ts";
-import type { CheckMode, SessionInspectMode, TaskSummary } from "./types.ts";
+import type { CheckMode, SessionInspectMode, SubmitTaskOptions, TaskSummary } from "./types.ts";
 
 /**
  * The one tool surface.
@@ -91,6 +91,14 @@ export interface CapabilityContext {
    * reporting the truth about the connection could contradict the handshake.
    */
   protocol: () => { era: "legacy" | "modern"; version?: string };
+  /**
+   * Internal, transport-supplied: the live-only observer for a submission to
+   * `agent` by THIS request's authenticated caller, or undefined for the
+   * ordinary recovering submission. Consulted after the agent is resolved
+   * and authorized; it never changes a declaration. `call` carries what the
+   * client declared on this request.
+   */
+  liveOnlyFor?: (agent: string, call: CallContext) => SubmitTaskOptions["liveOnly"];
 }
 
 export interface CapabilityResult {
@@ -116,10 +124,14 @@ export interface Capability {
   };
   /** True for the one capability that changes anything. Drives the description prefix and the annotations. */
   mutates: boolean;
-  handler: (
-    args: Record<string, unknown>,
-    opts?: { signal?: AbortSignal },
-  ) => Promise<CapabilityResult> | CapabilityResult;
+  handler: (args: Record<string, unknown>, opts?: CallContext) => Promise<CapabilityResult> | CapabilityResult;
+}
+
+/** Per-call facts a transport lifts off the request; never a tool argument. */
+export interface CallContext {
+  signal?: AbortSignal;
+  /** Extension ids the client declared in this request's own capabilities (2026-07-28 envelope). */
+  clientExtensions?: readonly string[];
 }
 
 export const GET_TOKEN_HINT =
@@ -362,19 +374,26 @@ Pass a sessionKey from a previous task to continue the same thread.`,
         // reachable effect, not its implementation.
         openWorldHint: true,
       },
-      handler: (args) => {
+      handler: (args, call) => {
         const requestedAgent = str(args.agent) ?? scope.defaultId;
         if (!scope.allowedIds.includes(requestedAgent)) return refuseAgent(requestedAgent);
         try {
-          const result = runTask(pool, {
-            task: str(args.task) ?? "",
-            agent: requestedAgent,
-            context: str(args.context),
-            sessionKey: str(args.sessionKey),
-            // The credential's identity is ground truth; a model-supplied
-            // senderName only fills in when the connection is anonymous.
-            senderName: identity.user ?? str(args.senderName),
+          const liveOnly = ctx.liveOnlyFor?.(requestedAgent, {
+            clientExtensions: call?.clientExtensions ?? [],
           });
+          const result = runTask(
+            pool,
+            {
+              task: str(args.task) ?? "",
+              agent: requestedAgent,
+              context: str(args.context),
+              sessionKey: str(args.sessionKey),
+              // The credential's identity is ground truth; a model-supplied
+              // senderName only fills in when the connection is anonymous.
+              senderName: identity.user ?? str(args.senderName),
+            },
+            liveOnly ? { liveOnly } : undefined,
+          );
           const structuredContent = buildRunTaskStructuredContent(result);
           return {
             structuredContent,

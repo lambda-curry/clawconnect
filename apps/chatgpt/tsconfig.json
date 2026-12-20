@@ -28,6 +28,6 @@
     // is why it lives here and not in tsconfig.build.json.
     "allowImportingTsExtensions": true
   },
-  "include": ["src"],
+  "include": ["src", "test"],
   "exclude": ["node_modules"]
 }

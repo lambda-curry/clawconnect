@@ -87,6 +87,7 @@ export {
 } from "./tools.ts";
 export { buildCapabilities, GET_TOKEN_HINT } from "./capability.ts";
 export type {
+  CallContext,
   Capability,
   CapabilityContext,
   CapabilityResult,
@@ -128,6 +129,7 @@ export type {
   JobPrompt,
   JobSnapshot,
   JobStatus,
+  LiveCompletion,
   LogEntry,
   NextAction,
   ResultSource,
@@ -135,6 +137,8 @@ export type {
   SessionAttachmentState,
   SessionInspectMode,
   SessionInspectResult,
+  SessionPathCounts,
+  SubmitTaskOptions,
   TaskInput,
   TaskSummary,
   TaskStatus,
