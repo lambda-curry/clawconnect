@@ -288,6 +288,10 @@ describe("live-only: an empty final never publishes held partial text", () => {
       await until(() => stack.job.status !== "running");
       expect(stack.job.status).toBe("error");
       expect(stack.job.terminalReason).toBe("live-only-no-final");
+      expect(stack.job.upstreamState).toBe("connected");
+      expect(stack.sessions.getSessionState(stack.job.sessionKey)?.recommendedNextStep).toContain(
+        "Inspect the session upstream before re-submitting",
+      );
       expect(stack.job.summary ?? "").not.toContain("unfinished part");
       expect(stack.completions).toEqual([]);
       expect(stack.fx.rpcs).toEqual(["connect", "chat.send"]);
@@ -326,6 +330,10 @@ describe("live-only: an empty final never publishes held partial text", () => {
       await until(() => stack.job.status !== "running");
       expect(stack.job.status).toBe("error");
       expect(stack.job.terminalReason).toBe("live-only-no-final");
+      expect(stack.job.upstreamState).toBe("connected");
+      expect(stack.sessions.getSessionState(stack.job.sessionKey)?.recommendedNextStep).toContain(
+        "Inspect the session upstream before re-submitting",
+      );
       expect(stack.completions).toEqual([]);
       expect(stack.fx.rpcs).toEqual(["connect", "chat.send"]);
       expect(stack.sessions.pathCounts()).toEqual(zeroPaths);

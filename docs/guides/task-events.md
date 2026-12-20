@@ -87,7 +87,10 @@ by a hash of the grant and contain no principal or agent name.
 
 A restarted server reloads each snapshot, validates it completely, prunes it
 to the limits, and keeps its epoch, so a cursor issued before the restart
-resumes without a gap. A snapshot that fails validation is renamed to
+resumes without a gap as long as the needed occurrences remain within the
+retention bounds (`maxEvents` and `maxAgeMs`) while the producer is stopped.
+If occurrences expire before restart, pruning advances the floor and the old
+cursor resumes with `truncated: true`. A snapshot that fails validation is renamed to
 `<file>.corrupt-<timestamp>` and reported through `get_connection_info`'s
 `degradedStores` (kind `event-replay`); the grant starts a fresh epoch, and
 every older cursor reads as truncated. If the unreadable file cannot be moved

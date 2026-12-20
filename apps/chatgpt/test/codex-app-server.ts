@@ -150,15 +150,23 @@ export class CodexAppServer {
       },
       stdio: ["pipe", "pipe", "pipe"],
     });
-    this.exited = new Promise((resolve) => this.child.once("exit", (code) => resolve(code)));
+    this.exited = new Promise((resolve) => {
+      let settled = false;
+      const done = (code: number | null, err?: Error) => {
+        if (settled) return;
+        settled = true;
+        const failure = err ?? new Error("codex app-server exited");
+        for (const p of this.pending.values()) p.reject(failure);
+        this.pending.clear();
+        resolve(code);
+      };
+      this.child.once("exit", (code) => done(code));
+      this.child.once("error", (err) => done(null, err));
+    });
     createInterface({ input: this.child.stdout }).on("line", (line) => this.onLine(line));
     createInterface({ input: this.child.stderr }).on("line", (line) => {
       this.stderrTail.push(line);
       if (this.stderrTail.length > 40) this.stderrTail.shift();
-    });
-    this.child.once("exit", () => {
-      for (const p of this.pending.values()) p.reject(new Error("codex app-server exited"));
-      this.pending.clear();
     });
   }
 

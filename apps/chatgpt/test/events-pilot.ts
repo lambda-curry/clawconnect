@@ -955,7 +955,7 @@ async function runPilot(): Promise<number> {
         fixtureOnly?: boolean;
       } = {},
     ) {
-      if (only && !only.includes(name)) return;
+      if (only && !only.includes(name) && !(LIVE && name === "live_qualification")) return;
       if (opts.fixtureOnly && LIVE) {
         results.push({ scenario: name, skipped: "fixture-only: a real gateway cannot be made to answer out of order", pass: true });
         return;

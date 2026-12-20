@@ -528,15 +528,30 @@ export class Receiver {
     throw this.crashed;
   }
 
+  private closed = false;
+  private startWork?: Promise<void>;
+  private pumpWork?: Promise<void>;
+
   /** Rule 8: one bounded reconciliation pass over durable state, then everything is event-driven. */
   async start(): Promise<void> {
-    await this.reconcile();
-    this.o.trace("receiver_started", {
-      receiver: this.o.receiverId,
-      pending: this.o.store.dispatches(this.sub.thread_id).map((d) => d.state),
-    });
-    await this.pump();
-    await this.connect();
+    if (this.closed) return;
+    const work = (async () => {
+      await this.reconcile();
+      if (this.closed) return;
+      this.o.trace("receiver_started", {
+        receiver: this.o.receiverId,
+        pending: this.o.store.dispatches(this.sub.thread_id).map((d) => d.state),
+      });
+      await this.pump();
+      if (this.closed) return;
+      await this.connect();
+    })();
+    this.startWork = work;
+    try {
+      await work;
+    } finally {
+      if (this.startWork === work) this.startWork = undefined;
+    }
   }
 
   /**
@@ -587,6 +602,7 @@ export class Receiver {
     const busyAtStart = !host.isIdle(threadId);
     const waitStarted = Date.now();
     const idle = await this.untilIdle(threadId, this.o.reconcileIdleWaitMs ?? DEFAULT_RECONCILE_IDLE_WAIT_MS);
+    if (this.closed) return;
     if (busyAtStart) {
       this.o.trace("reconcile_waited_for_idle", { receiver: receiverId, threadId, idle, waitedMs: Date.now() - waitStarted });
     }
@@ -809,19 +825,24 @@ export class Receiver {
     await this.pump();
   }
 
-  private idleWaiters: Array<() => void> = [];
+  private idleWaiters: Array<(idle: boolean) => void> = [];
 
   private wakeIdleWaiters(): void {
-    if (this.o.host.isIdle(this.sub.thread_id)) for (const wake of this.idleWaiters.splice(0)) wake();
+    if (this.o.host.isIdle(this.sub.thread_id)) for (const wake of this.idleWaiters.splice(0)) wake(true);
   }
 
-  /** Resolves true once the host reports the thread idle, false at the bound. */
+  private cancelIdleWaiters(): void {
+    for (const wake of this.idleWaiters.splice(0)) wake(false);
+  }
+
+  /** Resolves true once the host reports the thread idle, false at the bound or on close(). */
   private untilIdle(threadId: string, ms: number): Promise<boolean> {
+    if (this.closed) return Promise.resolve(false);
     if (this.o.host.isIdle(threadId)) return Promise.resolve(true);
     return new Promise((resolve) => {
-      const wake = () => {
+      const wake = (idle: boolean) => {
         clearTimeout(timer);
-        resolve(true);
+        resolve(idle);
       };
       const timer = setTimeout(() => {
         this.idleWaiters = this.idleWaiters.filter((w) => w !== wake);
@@ -864,22 +885,33 @@ export class Receiver {
   /** Serialized: a wake that lands mid-pass runs one more pass, never a concurrent one. */
   private async pump(): Promise<void> {
     if (this.crashed) throw this.crashed;
+    if (this.closed) return;
     if (this.pumping) {
       this.pumpAgain = true;
       return;
     }
     this.pumping = true;
+    const work = (async () => {
+      try {
+        do {
+          this.pumpAgain = false;
+          if (this.closed) break;
+          await this.pass();
+        } while (this.pumpAgain && !this.closed);
+      } finally {
+        this.pumping = false;
+      }
+    })();
+    this.pumpWork = work;
     try {
-      do {
-        this.pumpAgain = false;
-        await this.pass();
-      } while (this.pumpAgain);
+      await work;
     } finally {
-      this.pumping = false;
+      if (this.pumpWork === work) this.pumpWork = undefined;
     }
   }
 
   private async pass() {
+    if (this.closed) return;
     const { store, host, receiverId } = this.o;
     const sub = this.sub;
     if (store.matchPending(this.o.key) > 0) {
@@ -888,7 +920,9 @@ export class Receiver {
     if (!host.isIdle(sub.thread_id)) return;
     store.markReady(sub.thread_id);
     for (const row of store.dispatches(sub.thread_id)) {
+      if (this.closed) break;
       if (row.state !== "ready") continue;
+      if (!host.isIdle(sub.thread_id)) break;
       const clientMessageId = randomUUID();
       if (!store.claim(row.threadId, row.taskId, receiverId, clientMessageId)) {
         this.o.trace("claim_lost", { receiver: receiverId, taskId: row.taskId });
@@ -944,6 +978,10 @@ export class Receiver {
   }
 
   async close(): Promise<void> {
+    this.closed = true;
+    this.cancelIdleWaiters();
     await this.disconnect();
+    await this.startWork?.catch(() => {});
+    await this.pumpWork?.catch(() => {});
   }
 }

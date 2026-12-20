@@ -260,7 +260,14 @@ export class ReplayJournal {
       const entry: ReplayEntry = { sequence: this.state.head + 1, occurredAt: this.now(), eventId, taskId };
       const next: ReplaySnapshot = { ...this.state, head: entry.sequence, entries: [...this.state.entries, entry] };
       this.prune(next);
-      if (this.file) await writeSnapshot(this.file, next, this.syncDir);
+      if (this.file) {
+        try {
+          await writeSnapshot(this.file, next, this.syncDir);
+        } catch (err) {
+          this.degraded(`could not persist replay snapshot at ${this.file}: ${(err as Error).message}`);
+          throw err;
+        }
+      }
       this.state = next;
       await then?.(entry);
       return entry;

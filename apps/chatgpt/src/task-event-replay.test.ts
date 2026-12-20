@@ -248,11 +248,15 @@ describe("replay journal — durability", () => {
 
   it("a failed durable write fails the append and changes nothing", async () => {
     const dir = scratch();
-    const j = journal({ dir });
+    const degraded: StoreDegradation[] = [];
+    const j = journal({ dir, degraded });
     await j.append("t1");
     chmodSync(dir, 0o500);
     await expect(j.append("t2")).rejects.toThrow();
     expect(j.head).toBe(1);
+    expect(degraded).toEqual([
+      expect.objectContaining({ kind: "event-replay", message: expect.stringContaining("could not persist replay snapshot") }),
+    ]);
     chmodSync(dir, 0o700);
     expect(journal({ dir }).head).toBe(1);
   });

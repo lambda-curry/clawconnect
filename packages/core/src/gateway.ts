@@ -1502,9 +1502,13 @@ export class OpenClawGateway {
       );
     }
 
-    const stopThisTranscriptWatch = options.liveOnly
-      ? () => {}
-      : await this.startTranscriptWatch(sessionKey, onEvent, onTranscriptState);
+    let stopThisTranscriptWatch: () => void;
+    if (options.liveOnly) {
+      onTranscriptState?.({ upstream: "connected", transcript: "detached" });
+      stopThisTranscriptWatch = () => {};
+    } else {
+      stopThisTranscriptWatch = await this.startTranscriptWatch(sessionKey, onEvent, onTranscriptState);
+    }
 
     const idempotencyKey = randomUUID();
 

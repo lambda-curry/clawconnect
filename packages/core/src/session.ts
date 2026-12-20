@@ -1909,7 +1909,8 @@ export class SessionManager {
       lastJobId: job.jobId,
       lastSummary: message,
       artifacts: job.artifacts,
-      recommendedNextStep: deriveNextStep(job.artifacts, "error"),
+      recommendedNextStep:
+        "The run's outcome was not observed live. Inspect the session upstream before re-submitting.",
     });
     this.persistActiveJobs();
     logDebug(`[job ${job.jobId}] live-only: ${terminalReason}`);
