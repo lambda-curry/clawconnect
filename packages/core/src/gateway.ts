@@ -1656,34 +1656,37 @@ export class OpenClawGateway {
           // text is typically a short ack ("Sent the packet inline through
           // chat.") and the real body lives in the tool args.
           const finalText = extractText(blocks);
-          const liveText = finalText || accumulated || agentStreamText;
-          if (options.liveOnly && !finalText) {
-            // Live-only has no recovery behind it, so held partial text
-            // would be published as the completed answer. Fail closed.
+          if (options.liveOnly) {
+            // Live-only has no recovery behind it: only the final frame's own
+            // meaningful text counts (never held deltas, stream text, captured
+            // `message` tool input, or whitespace-only text). Fail closed.
             cleanup();
-            resolve(NO_SUMMARY_SENTINEL);
-          } else if (messageToolReply) {
-            cleanup();
-            logDebug(
-              `[openclaw-gateway] preferring captured \`message\` tool reply ` +
-                `(${messageToolReply.length} chars) over live final text (${liveText.length} chars)`,
-            );
-            resolve(messageToolReply);
-          } else if (liveText) {
-            cleanup();
-            resolve(liveText);
+            resolve(finalText.trim() ? finalText : NO_SUMMARY_SENTINEL);
           } else {
-            // The live stream yielded no final text. On long / compaction-heavy
-            // runs the gateway's chat buffer can be wiped mid-run by a
-            // compaction-triggered lifecycle error, so the real final response
-            // exists only in the persisted transcript (SFR-247). Read it back
-            // before falling through to the generic "no response" sentinel.
-            logDebug("[openclaw-gateway] no live final text — trying transcript fallback");
-            cleanup(false);
-            this.fetchTranscriptFinalText(sessionKey).then(
-              (transcriptText) => resolve(transcriptText || NO_SUMMARY_SENTINEL),
-              () => resolve(NO_SUMMARY_SENTINEL),
-            );
+            const liveText = finalText || accumulated || agentStreamText;
+            if (messageToolReply) {
+              cleanup();
+              logDebug(
+                `[openclaw-gateway] preferring captured \`message\` tool reply ` +
+                  `(${messageToolReply.length} chars) over live final text (${liveText.length} chars)`,
+              );
+              resolve(messageToolReply);
+            } else if (liveText) {
+              cleanup();
+              resolve(liveText);
+            } else {
+              // The live stream yielded no final text. On long / compaction-heavy
+              // runs the gateway's chat buffer can be wiped mid-run by a
+              // compaction-triggered lifecycle error, so the real final response
+              // exists only in the persisted transcript (SFR-247). Read it back
+              // before falling through to the generic "no response" sentinel.
+              logDebug("[openclaw-gateway] no live final text — trying transcript fallback");
+              cleanup(false);
+              this.fetchTranscriptFinalText(sessionKey).then(
+                (transcriptText) => resolve(transcriptText || NO_SUMMARY_SENTINEL),
+                () => resolve(NO_SUMMARY_SENTINEL),
+              );
+            }
           }
         } else if (payload.state === "aborted") {
           cleanup();

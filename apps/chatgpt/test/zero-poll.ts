@@ -11,7 +11,11 @@ import type { RpcRecord } from "./openclaw-fixture.ts";
  *   gateway  — every RPC that reached the OpenClaw socket (the fixture's log);
  *   core     — SessionManager's own count of entries into each path that
  *              reads upstream state on its own initiative;
- *   host     — continuation turns the agent host actually started.
+ *   host     — continuation turns the agent host actually started, and every
+ *              turn/start and history read ATTEMPTED on the host's wire,
+ *              answered or not. A history read is allowed only as part of a
+ *              receiver's one bounded startup reconciliation pass (at most
+ *              one pass per receiver start); any other is a poll.
  *
  * Each boundary can be fooled on its own; agreeing across four that share
  * nothing is the claim. `findViolations` is the single judge, and the
@@ -26,6 +30,51 @@ import type { RpcRecord } from "./openclaw-fixture.ts";
  * a pass, and a request body the proxy could not read is a violation too.
  */
 
+/**
+ * One history read on the host wire, tagged with the reconciliation pass that
+ * made it (if any) and which read request of that pass it belonged to.
+ */
+export interface HostHistoryRead {
+  pass?: string;
+  /** 1 for the pass's one read; anything higher is a re-read, i.e. a loop. */
+  request?: number;
+}
+
+/** One request attempted on the agent host's wire, tagged by whoever issued it (`kind|scenario|...`). */
+export interface HostWireRecord {
+  method: string;
+  tag?: string;
+}
+
+/** Host methods that read a thread's history; each one is a history read wherever it came from. */
+const HOST_HISTORY_METHODS = new Set(["thread/turns/list", "thread/read"]);
+
+/**
+ * Attributes one scenario's COMPLETE host-wire interval. Nothing is dropped
+ * before judging — that is the point: a filter on the scenario's own tag
+ * would silently discard exactly the requests nobody can account for. Every
+ * history read without this scenario's reconciliation tag is a read outside
+ * reconciliation, and every turn/start that is not this scenario's
+ * receiver continuation or its own setup turn is an unattributed attempt;
+ * findViolations flags both.
+ */
+export function classifyHostWire(wire: HostWireRecord[], scenario: string) {
+  const historyReads: HostHistoryRead[] = [];
+  let turnStartAttempts = 0;
+  let unattributedTurnStarts = 0;
+  for (const w of wire) {
+    const [kind, owner, who, request] = w.tag?.split("|") ?? [];
+    const ours = owner === scenario;
+    if (HOST_HISTORY_METHODS.has(w.method)) {
+      historyReads.push(ours && kind === "history" && who ? { pass: who, request: Number(request) } : {});
+    } else if (w.method === "turn/start") {
+      if (ours && kind === "turn" && who === "receiver") turnStartAttempts += 1;
+      else if (!(ours && kind === "turn" && (who === "initial" || who === "warmup"))) unattributedTurnStarts += 1;
+    }
+  }
+  return { historyReads, turnStartAttempts, unattributedTurnStarts };
+}
+
 export interface McpCall {
   at: number;
   method: string;
@@ -33,9 +82,14 @@ export interface McpCall {
   tool?: string;
 }
 
-/** A forwarding proxy in front of the app that records each JSON-RPC method from the raw request body. */
-export async function startMcpCaptureProxy(targetPort: number) {
+/**
+ * A forwarding proxy in front of the app that records each JSON-RPC method
+ * from the raw request body. `setTarget` moves it to a restarted producer, so
+ * one capture spans every producer generation behind the same endpoint.
+ */
+export async function startMcpCaptureProxy(initialTargetPort: number) {
   const calls: McpCall[] = [];
+  let targetPort = initialTargetPort;
   const server: Server = createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on("data", (c: Buffer) => chunks.push(c));
@@ -85,6 +139,9 @@ export async function startMcpCaptureProxy(targetPort: number) {
   return {
     port,
     calls,
+    setTarget(next: number) {
+      targetPort = next;
+    },
     close: () =>
       new Promise<void>((resolve) => {
         server.closeAllConnections();
@@ -106,7 +163,19 @@ export interface BoundaryCaptures {
   /** Read off the live SessionManager; undefined when the hook was never attached. */
   core: SessionPathCounts | undefined;
   /** Continuation turns started and seen completing, and the wakes the scenario expects. */
-  host: { turnStarts: number; turnCompletions: number; expectedWakes: number };
+  host: {
+    turnStarts: number;
+    turnCompletions: number;
+    expectedWakes: number;
+    /** Continuation turn/start RPCs attempted at the host wire boundary, answered or not. */
+    turnStartAttempts?: number;
+    /** History reads at the host wire boundary. */
+    historyReads?: HostHistoryRead[];
+    /** Receiver process starts, each entitled to one reconciliation pass. */
+    receiverStarts?: number;
+    /** turn/start attempts in the scenario's wire interval that no known party issued. */
+    unattributedTurnStarts?: number;
+  };
   /**
    * The traffic each boundary must show for its silence to mean anything.
    * Defaults to an events scenario's; the ordinary-polling control has no
@@ -116,7 +185,8 @@ export interface BoundaryCaptures {
 }
 
 export interface Violation {
-  boundary: "mcp" | "gateway" | "core" | "host" | "evidence";
+  /** `hostHistory` is host-side polling; `host` is a wrong wake or attempt count. */
+  boundary: "mcp" | "gateway" | "core" | "host" | "hostHistory" | "evidence";
   detail: string;
 }
 
@@ -169,7 +239,41 @@ export function findViolations(c: BoundaryCaptures): Violation[] {
       detail: `turn/start ${c.host.turnStarts}, expected ${c.host.expectedWakes}`,
     });
   }
+  if (c.host.turnStartAttempts !== undefined && c.host.turnStartAttempts !== c.host.expectedWakes) {
+    out.push({
+      boundary: "host",
+      detail: `turn/start attempted ${c.host.turnStartAttempts}, expected ${c.host.expectedWakes}`,
+    });
+  }
+  if ((c.host.unattributedTurnStarts ?? 0) > 0) {
+    out.push({ boundary: "host", detail: `${c.host.unattributedTurnStarts} unattributed turn/start attempt(s)` });
+  }
+  const reads = classifyHistoryReads(c.host);
+  if (reads.outsideReconciliation > 0) {
+    out.push({ boundary: "hostHistory", detail: `${reads.outsideReconciliation} history read(s) outside restart reconciliation` });
+  }
+  if (reads.rereads > 0) {
+    out.push({ boundary: "hostHistory", detail: `${reads.rereads} repeated history read(s) within a reconciliation pass` });
+  }
+  if (reads.passes > (c.host.receiverStarts ?? 0)) {
+    out.push({
+      boundary: "hostHistory",
+      detail: `${reads.passes} reconciliation pass(es) for ${c.host.receiverStarts ?? 0} receiver start(s)`,
+    });
+  }
   return out;
+}
+
+/** Bounded one-time restart reconciliation versus anything that looks like a history polling loop. */
+export function classifyHistoryReads(host: BoundaryCaptures["host"]) {
+  const reads = host.historyReads ?? [];
+  const tagged = reads.filter((r) => r.pass !== undefined);
+  return {
+    reconciliationReads: tagged.length,
+    passes: new Set(tagged.map((r) => r.pass)).size,
+    rereads: tagged.filter((r) => (r.request ?? 1) > 1).length,
+    outsideReconciliation: reads.length - tagged.length,
+  };
 }
 
 /** Polls only: a wrong wake count or missing evidence fails a run without being a poll. */

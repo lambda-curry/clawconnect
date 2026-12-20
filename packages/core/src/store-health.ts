@@ -2,7 +2,9 @@ import { existsSync, readFileSync, renameSync } from "node:fs";
 
 /**
  * The difference between "the file is not there" and "the file could not be
- * read", for the two JSON-array-backed stores.
+ * read", for every JSON-file-backed store: the job and attachment arrays,
+ * and the task-event replay snapshots (which validate their own shape and
+ * call `preserveUnreadableFile` directly).
  *
  * Both used to answer a read failure with `[]` and a stderr line. That is a
  * lie in the second case, and a self-erasing one: SessionManager rehydrates
@@ -18,7 +20,7 @@ import { existsSync, readFileSync, renameSync } from "node:fs";
  * refusing to persist is recoverable, silently shredding the only copy of the
  * in-flight set is not.
  */
-export type StoreKind = "job" | "attachment";
+export type StoreKind = "job" | "attachment" | "event-replay";
 
 export type StoreDegradation = {
   kind: StoreKind;
@@ -73,14 +75,14 @@ export function loadJsonArrayFile(
   } catch (err) {
     return {
       entries: [],
-      blocked: preserve(filePath, kind, (err as Error).message, onDegraded, now()),
+      blocked: preserveUnreadableFile(filePath, kind, (err as Error).message, onDegraded, now()),
     };
   }
   return { entries, blocked: false };
 }
 
 /** Renames the unreadable file aside and reports it. Returns true when the store must now refuse to save. */
-function preserve(
+export function preserveUnreadableFile(
   filePath: string,
   kind: StoreKind,
   reason: string,

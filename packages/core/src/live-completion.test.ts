@@ -313,6 +313,46 @@ describe("live-only: an empty final never publishes held partial text", () => {
       await stack.close();
     }
   });
+
+  it("rejects a whitespace-only final frame without publishing or reading transcript", async () => {
+    const stack = await liveStack((send, id) => {
+      send({ type: "res", id, ok: true, payload: { runId: "run-1" } });
+      setTimeout(() => {
+        send(chatDelta("partial"));
+        send(chatFinal("   \n\t  "));
+      }, 30);
+    });
+    try {
+      await until(() => stack.job.status !== "running");
+      expect(stack.job.status).toBe("error");
+      expect(stack.job.terminalReason).toBe("live-only-no-final");
+      expect(stack.completions).toEqual([]);
+      expect(stack.fx.rpcs).toEqual(["connect", "chat.send"]);
+      expect(stack.sessions.pathCounts()).toEqual(zeroPaths);
+    } finally {
+      await stack.close();
+    }
+  });
+
+  it("returns only the final frame's own text even when a message tool call was captured", async () => {
+    const stack = await liveStack((send, id) => {
+      send({ type: "res", id, ok: true, payload: { runId: "run-1" } });
+      setTimeout(() => {
+        send(agentFrame("tool", { phase: "start", name: "message", args: { message: "tool reply body" } }));
+        send(chatFinal("final frame text"));
+      }, 30);
+    });
+    try {
+      await until(() => stack.job.status !== "running");
+      expect(stack.job.status).toBe("completed");
+      expect(stack.job.summary).toBe("final frame text");
+      expect(stack.completions).toEqual([stack.job.jobId]);
+      expect(stack.fx.rpcs).toEqual(["connect", "chat.send"]);
+      expect(stack.sessions.pathCounts()).toEqual(zeroPaths);
+    } finally {
+      await stack.close();
+    }
+  });
 });
 
 describe("live-only: a confirmed cancellation releases the observation at once", () => {

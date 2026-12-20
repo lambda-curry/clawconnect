@@ -20,12 +20,19 @@ import type { EventSubscription } from "@modelcontextprotocol/client/ext/events"
  *   dispatches    — one row per (thread, task); its state machine is the
  *                   at-most-once guard on the external turn/start:
  *                   received → ready → dispatching → accepted → completed,
- *                   or `uncertain` when a crash leaves the outcome unknown.
+ *                   `failed` when the host reports the turn failed, or
+ *                   `uncertain` when the outcome cannot be known.
+ *
+ * Every claim carries a fresh `clientMessageId` (a UUID), durable on the row
+ * BEFORE turn/start is issued, passed to the host as the turn's client user
+ * message id, and embedded in the continuation prompt itself. That is what
+ * lets a restarted receiver ask the host's own durable history what became
+ * of a claim it cannot remember, matching on the exact thread, id, and text.
  *
  * Work happens only in reaction to something: an event arriving, a task
- * being bound, the thread going idle, a turn completing — plus ONE pass over
- * durable pending rows at startup. The only timer in this file bounds a
- * single host.startTurn call; nothing here polls.
+ * being bound, the thread going idle, a turn completing — plus ONE bounded
+ * reconciliation pass at startup, which reads host history once per thread.
+ * The only timers in this file bound a single host call; nothing here polls.
  */
 
 export type DispatchState =
@@ -34,12 +41,15 @@ export type DispatchState =
   | "dispatching"
   | "accepted"
   | "completed"
+  | "failed"
   | "uncertain";
 
 export const CRASH_POINTS = [
   "before_inbox_commit",
   "after_inbox_commit",
   "after_claim",
+  /** turn/start handed to the host, its answer not yet seen. */
+  "turn_start_in_flight",
   "after_turn_start",
   "after_accept",
   "after_complete",
@@ -52,9 +62,26 @@ export interface DispatchRow {
   nonce: string;
   state: DispatchState;
   claimedBy: string | null;
+  clientMessageId: string | null;
   turnId: string | null;
   output: string | null;
   reason: string | null;
+  /** Why a restart could not settle a known turn; the state itself is kept. */
+  recoveryError: string | null;
+}
+
+/** One turn as the host's durable history reports it. */
+export interface HostTurn {
+  turnId: string;
+  status: "completed" | "inProgress" | "failed" | "interrupted";
+  userMessages: Array<{ clientId: string | null; text: string }>;
+  output: string | null;
+}
+
+/** A history read; `complete: false` when the host could not return all of it. */
+export interface HostHistory {
+  turns: HostTurn[];
+  complete: boolean;
 }
 
 export interface OccurrenceInput {
@@ -100,9 +127,11 @@ export class ContinuationStore {
         nonce TEXT NOT NULL,
         state TEXT NOT NULL,
         claimed_by TEXT,
+        client_message_id TEXT,
         turn_id TEXT,
         output TEXT,
         reason TEXT,
+        recovery_error TEXT,
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (thread_id, task_id)
       );
@@ -250,24 +279,27 @@ export class ContinuationStore {
   }
 
   /**
-   * Rule 5: one conditional UPDATE is the claim. SQLite serializes writers,
-   * so of any number of receivers racing on the same row exactly one sees
-   * `changes === 1`; the others see 0 and stand down. A thread with a turn
-   * already dispatching or accepted is busy, whatever its idle report said.
+   * Rule 5: one conditional UPDATE is the claim, and it records the claim's
+   * clientMessageId in the same write — durable before the host hears
+   * anything. SQLite serializes writers, so of any number of receivers
+   * racing on the same row exactly one sees `changes === 1`; the others see
+   * 0 and stand down. A thread with a turn dispatching, accepted, or
+   * `uncertain` (an RPC that may still be in flight) is busy, whatever its
+   * idle report said.
    */
-  claim(threadId: string, taskId: string, receiverId: string): boolean {
+  claim(threadId: string, taskId: string, receiverId: string, clientMessageId: string): boolean {
     return (
       Number(
         this.db
           .prepare(
-            `UPDATE dispatches SET state = 'dispatching', claimed_by = ?, updated_at = ?
+            `UPDATE dispatches SET state = 'dispatching', claimed_by = ?, client_message_id = ?, updated_at = ?
              WHERE thread_id = ? AND task_id = ? AND state = 'ready'
                AND NOT EXISTS (
                  SELECT 1 FROM dispatches busy
-                 WHERE busy.thread_id = ? AND busy.state IN ('dispatching', 'accepted')
+                 WHERE busy.thread_id = ? AND busy.state IN ('dispatching', 'accepted', 'uncertain')
                )`,
           )
-          .run(receiverId, Date.now(), threadId, taskId, threadId).changes,
+          .run(receiverId, clientMessageId, Date.now(), threadId, taskId, threadId).changes,
       ) === 1
     );
   }
@@ -281,36 +313,75 @@ export class ContinuationStore {
       .run(turnId, Date.now(), threadId, taskId);
   }
 
-  complete(threadId: string, turnId: string, output: string): boolean {
+  /**
+   * Rule 9, at restart: what the host's history proved about a claim this
+   * receiver made in a previous life. Every transition is conditional on the
+   * row still being this receiver's unsettled claim, so it can never
+   * overwrite a row another receiver has since accepted or completed. None
+   * of them starts anything: a claim with no conclusive evidence stays (or
+   * becomes) `uncertain` and is never retried.
+   */
+  recoverClaim(
+    row: Pick<DispatchRow, "threadId" | "taskId">,
+    receiverId: string,
+    outcome:
+      | { state: "accepted"; turnId: string }
+      | { state: "completed"; turnId: string; output: string }
+      | { state: "failed"; turnId: string; reason: string }
+      | { state: "uncertain"; reason: string; turnId?: string },
+  ): boolean {
+    const turnId = "turnId" in outcome && outcome.turnId !== undefined ? outcome.turnId : null;
+    const output = outcome.state === "completed" ? outcome.output : null;
+    const reason = "reason" in outcome ? outcome.reason : null;
     return (
       Number(
         this.db
           .prepare(
-            "UPDATE dispatches SET state = 'completed', output = ?, updated_at = ? WHERE thread_id = ? AND turn_id = ? AND state = 'accepted'",
+            `UPDATE dispatches SET state = ?, turn_id = COALESCE(?, turn_id), output = COALESCE(?, output),
+               reason = COALESCE(?, reason), updated_at = ?
+             WHERE thread_id = ? AND task_id = ? AND claimed_by = ? AND state IN ('dispatching', 'uncertain')`,
           )
-          .run(output, Date.now(), threadId, turnId).changes,
+          .run(outcome.state, turnId, output, reason, Date.now(), row.threadId, row.taskId, receiverId).changes,
       ) === 1
     );
   }
 
   /**
-   * Rule 9: a dispatch THIS receiver claimed in a previous life and never saw
-   * accepted is unknowable — turn/start may or may not have reached the host.
-   * It is marked `uncertain` and never retried; at-most-once means accepting
-   * that window rather than doubling the wake inside it.
+   * The host reports this exact turn finished. Settles the dispatch tied to
+   * it: an `accepted` one, or an `uncertain` one that a restart positively
+   * correlated to this turn id (only that path writes a turn id onto an
+   * uncertain row). Returns false when nothing was waiting on it — the row
+   * is not yet accepted, or is already settled.
    */
-  markOwnDispatchingUncertain(receiverId: string): DispatchRow[] {
-    return this.immediate(() => {
-      const rows = this.dispatches().filter(
-        (r) => r.state === "dispatching" && r.claimedBy === receiverId,
-      );
-      this.db
-        .prepare(
-          "UPDATE dispatches SET state = 'uncertain', reason = 'receiver_restart', updated_at = ? WHERE state = 'dispatching' AND claimed_by = ?",
-        )
-        .run(Date.now(), receiverId);
-      return rows;
-    });
+  settleTurn(threadId: string, turnId: string, outcome: { state: "completed"; output: string } | { state: "failed"; reason: string }): boolean {
+    return (
+      Number(
+        this.db
+          .prepare(
+            `UPDATE dispatches SET state = ?, output = ?, reason = ?, updated_at = ?
+             WHERE thread_id = ? AND turn_id = ? AND state IN ('accepted', 'uncertain')`,
+          )
+          .run(
+            outcome.state,
+            outcome.state === "completed" ? outcome.output : null,
+            outcome.state === "failed" ? outcome.reason : null,
+            Date.now(),
+            threadId,
+            turnId,
+          ).changes,
+      ) === 1
+    );
+  }
+
+  /** A known accepted turn that a restart could not settle: keep the state, record why. */
+  recordRecoveryError(threadId: string, taskId: string, error: string): boolean {
+    return (
+      Number(
+        this.db
+          .prepare("UPDATE dispatches SET recovery_error = ?, updated_at = ? WHERE thread_id = ? AND task_id = ? AND state = 'accepted'")
+          .run(error, Date.now(), threadId, taskId).changes,
+      ) === 1
+    );
   }
 
   /**
@@ -343,9 +414,11 @@ export class ContinuationStore {
       nonce: r.nonce!,
       state: r.state as DispatchState,
       claimedBy: r.claimed_by,
+      clientMessageId: r.client_message_id,
       turnId: r.turn_id,
       output: r.output,
       reason: r.reason,
+      recoveryError: r.recovery_error,
     }));
   }
 
@@ -363,9 +436,17 @@ export class ContinuationStore {
  */
 export interface HostPort {
   isIdle(threadId: string): boolean;
-  startTurn(threadId: string, text: string): Promise<{ turnId: string }>;
-  /** Turn outcomes the host already knows, for a receiver catching up after a restart. */
-  completedTurns(): Array<{ threadId: string; turnId: string; output: string }>;
+  /** `clientMessageId` becomes the turn's client user message id on the host. */
+  startTurn(threadId: string, text: string, clientMessageId: string): Promise<{ turnId: string }>;
+  /**
+   * Turn outcomes this process has already been told, with the status the
+   * host gave, for the race where a turn's end overtakes its acceptance.
+   */
+  completedTurns(): Array<{ threadId: string; turnId: string; output: string; status: string }>;
+  /** The host's durable history for one thread: read once per thread by the startup reconciliation. */
+  readHistory(threadId: string): Promise<HostHistory>;
+  /** Resolves once the host has received a turn/start this process issued (only the in-flight crash test waits on it). */
+  handedOff?(clientMessageId: string): Promise<void>;
 }
 
 export type TraceFn = (phase: string, data?: Record<string, unknown>) => void;
@@ -385,9 +466,15 @@ export interface ReceiverOptions {
   fetch?: typeof fetch;
   /** How long one host.startTurn may take before its outcome is declared unknown. */
   startTurnTimeoutMs?: number;
+  /** How long the startup history read may take before reconciliation gives up (uncertain). */
+  historyTimeoutMs?: number;
+  /** How long reconciliation waits for a busy thread to go idle before reading history anyway. */
+  reconcileIdleWaitMs?: number;
 }
 
 const DEFAULT_START_TURN_TIMEOUT_MS = 60_000;
+const DEFAULT_HISTORY_TIMEOUT_MS = 15_000;
+const DEFAULT_RECONCILE_IDLE_WAIT_MS = 15 * 60_000;
 
 /** A failure's class only — host error text can carry paths or prompt text. */
 function sanitizedReason(err: unknown): string {
@@ -408,8 +495,11 @@ export class ReceiverCrash extends Error {
   }
 }
 
-export const continuationPrompt = (nonce: string) =>
-  `Reply with exactly CONTINUED-${nonce} and nothing else.`;
+/** Deterministic, so reconciliation can compare the host's stored user message to it exactly. */
+export const continuationPrompt = (nonce: string, clientMessageId: string) =>
+  `[dispatch ${clientMessageId}] Reply with exactly CONTINUED-${nonce} and nothing else.`;
+
+const TERMINAL_FAILURE = new Set(["failed", "interrupted"]);
 
 export class Receiver {
   private client?: Client;
@@ -438,23 +528,189 @@ export class Receiver {
     throw this.crashed;
   }
 
-  /** Rule 8: one pass over durable state, then everything is event-driven. */
+  /** Rule 8: one bounded reconciliation pass over durable state, then everything is event-driven. */
   async start(): Promise<void> {
-    const uncertain = this.o.store.markOwnDispatchingUncertain(this.o.receiverId);
-    for (const row of uncertain) {
-      this.o.trace("dispatch_uncertain", { receiver: this.o.receiverId, taskId: row.taskId, reason: "receiver_restart" });
-    }
-    for (const done of this.o.host.completedTurns()) {
-      if (this.o.store.complete(done.threadId, done.turnId, done.output)) {
-        this.o.trace("dispatch_completed", { turnId: done.turnId, recovered: true });
-      }
-    }
+    await this.reconcile();
     this.o.trace("receiver_started", {
       receiver: this.o.receiverId,
       pending: this.o.store.dispatches(this.sub.thread_id).map((d) => d.state),
     });
     await this.pump();
     await this.connect();
+  }
+
+  /**
+   * What happened to this receiver's own unsettled claims while it was
+   * gone, asked of the host's durable history — once per thread, bounded,
+   * never repeated, never followed by a retry:
+   *
+   *   dispatching/uncertain, exactly one turn whose user message is this
+   *     claim's clientMessageId and exact prompt:
+   *       inProgress → accepted (its notification will finish it)
+   *       completed  → completed with the host's recorded output
+   *       failed/interrupted → failed (interrupted read while the host is
+   *         still busy → uncertain `host_busy`, tied to that turn; below)
+   *   no such turn, several, an incomplete history, or a failed read
+   *     → uncertain (zero retries: the RPC may still be in flight)
+   *   accepted → that exact turn only: completed/failed when the host says
+   *     so (not `interrupted` while still busy); otherwise it stays accepted
+   *     (with any recovery error recorded)
+   *   completed/failed → nothing
+   *
+   * The one read waits (bounded, on the host's own idle signal, never a
+   * timer loop) until the thread is idle. A host may list a running turn
+   * without its items — Codex app-server does, and can even report a running
+   * turn's status wrongly — so a read taken mid-turn cannot attribute the
+   * turn this claim may have started. The claim already excludes the thread,
+   * so waiting costs nothing. If the thread is still busy at the bound, the
+   * read happens anyway and an unattributable result is `host_busy`.
+   *
+   * Read while the host is still busy, `interrupted` is provisional, not
+   * terminal: Codex app-server has been seen listing a turn that is still
+   * running (and later completes) as `interrupted`. So at the bound an
+   * `accepted` row whose turn reads `interrupted` stays accepted (recovery
+   * error `host_busy`), and a `dispatching` claim matched to such a turn
+   * becomes `uncertain` (`host_busy`) WITH that turn id — still excluding
+   * the thread, and settled only by a completion notification for that
+   * exact turn. A verdict is final before any trace line is written, and a
+   * row that something else settled first is traced as
+   * `reconcile_already_settled`, never as a transition.
+   */
+  private async reconcile(): Promise<void> {
+    const { store, receiverId, host } = this.o;
+    const own = store
+      .dispatches(this.sub.thread_id)
+      .filter((r) => r.claimedBy === receiverId && ["dispatching", "accepted", "uncertain"].includes(r.state));
+    if (own.length === 0) return;
+    const threadId = this.sub.thread_id;
+    this.o.trace("reconcile_started", { receiver: receiverId, threadId, rows: own.map((r) => r.state) });
+    const busyAtStart = !host.isIdle(threadId);
+    const waitStarted = Date.now();
+    const idle = await this.untilIdle(threadId, this.o.reconcileIdleWaitMs ?? DEFAULT_RECONCILE_IDLE_WAIT_MS);
+    if (busyAtStart) {
+      this.o.trace("reconcile_waited_for_idle", { receiver: receiverId, threadId, idle, waitedMs: Date.now() - waitStarted });
+    }
+    let history: HostHistory | undefined;
+    let readError: string | undefined;
+    try {
+      history = await this.bounded(host.readHistory(threadId), this.o.historyTimeoutMs ?? DEFAULT_HISTORY_TIMEOUT_MS);
+      if (!history.complete) readError = "history_incomplete";
+    } catch (err) {
+      readError = err instanceof StartTurnTimeout ? "history_timeout" : `history_read_failed:${err instanceof Error ? err.name : typeof err}`;
+    }
+    for (const row of own) {
+      const observed = this.verdict(row, readError ? undefined : history);
+      const provisional = !idle && observed.state === "failed" && observed.reason === "turn_interrupted";
+      const base = { receiver: receiverId, taskId: row.taskId, from: row.state };
+      const cachedFor = (turnId: string) =>
+        host.completedTurns().find((t) => t.threadId === threadId && t.turnId === turnId);
+      const settleCached = (turnId: string, cached: { output: string; status: string }) => {
+        const outcome =
+          cached.status === "completed"
+            ? { state: "completed" as const, output: cached.output }
+            : { state: "failed" as const, reason: `turn_${cached.status}` };
+        const settled = store.settleTurn(threadId, turnId, outcome);
+        const phase = !settled
+          ? "reconcile_already_settled"
+          : outcome.state === "completed"
+            ? "dispatch_completed"
+            : "dispatch_failed";
+        this.o.trace(phase, { ...base, ...outcome, turnId, recovered: true, applied: settled });
+      };
+      if (row.state === "accepted") {
+        const terminal = (observed.state === "completed" || observed.state === "failed") && !provisional;
+        if (terminal) {
+          const settled = store.settleTurn(
+            threadId,
+            row.turnId!,
+            observed.state === "completed" ? { state: "completed", output: observed.output } : { state: "failed", reason: observed.reason },
+          );
+          const phase = !settled ? "reconcile_already_settled" : observed.state === "completed" ? "dispatch_completed" : "dispatch_failed";
+          this.o.trace(phase, { ...base, ...observed, recovered: true, applied: settled });
+          continue;
+        }
+        // A completion notification may have arrived while the history read was in flight.
+        const cached = row.turnId ? cachedFor(row.turnId) : undefined;
+        if (cached) {
+          settleCached(row.turnId!, cached);
+          continue;
+        }
+        const current = store.dispatches(threadId).find((d) => d.taskId === row.taskId);
+        if (!current || current.state !== "accepted") {
+          this.o.trace("reconcile_already_settled", { ...base, turnId: row.turnId, recovered: true, applied: false });
+          continue;
+        }
+        const recoveryError = provisional ? "host_busy" : observed.state === "uncertain" ? (readError ?? observed.reason) : undefined;
+        if (recoveryError && !store.recordRecoveryError(threadId, row.taskId, recoveryError)) {
+          this.o.trace("reconcile_already_settled", { ...base, turnId: row.turnId, recovered: true, applied: false });
+          continue;
+        }
+        this.o.trace("reconcile_kept_accepted", {
+          ...base,
+          turnId: row.turnId,
+          ...(provisional ? { observedStatus: "interrupted" } : {}),
+          ...(recoveryError ? { recoveryError } : {}),
+        });
+        continue;
+      }
+      const outcome: Parameters<ContinuationStore["recoverClaim"]>[2] = provisional && observed.state === "failed"
+        ? { state: "uncertain", reason: "host_busy", turnId: observed.turnId }
+        : observed.state === "uncertain" && readError
+          ? { state: "uncertain", reason: readError }
+          : observed.state === "uncertain" && !idle && observed.reason === "no_host_evidence"
+            ? { state: "uncertain", reason: "host_busy" }
+            : observed;
+      const moved = store.recoverClaim(row, receiverId, outcome);
+      const correlatedTurnId = "turnId" in outcome ? outcome.turnId : undefined;
+      const cached =
+        moved && correlatedTurnId && (outcome.state === "accepted" || outcome.state === "uncertain")
+          ? cachedFor(correlatedTurnId)
+          : undefined;
+      if (cached && correlatedTurnId) {
+        settleCached(correlatedTurnId, cached);
+        continue;
+      }
+      const phase = !moved
+        ? "reconcile_already_settled"
+        : outcome.state === "uncertain"
+          ? "dispatch_uncertain"
+          : outcome.state === "completed"
+            ? "dispatch_completed"
+            : outcome.state === "failed"
+              ? "dispatch_failed"
+              : "dispatch_accepted";
+      this.o.trace(phase, { ...base, ...outcome, ...(provisional ? { observedStatus: "interrupted" } : {}), recovered: true, applied: moved });
+    }
+  }
+
+  private verdict(
+    row: DispatchRow,
+    history: HostHistory | undefined,
+  ):
+    | { state: "accepted"; turnId: string }
+    | { state: "completed"; turnId: string; output: string }
+    | { state: "failed"; turnId: string; reason: string }
+    | { state: "uncertain"; reason: string } {
+    if (!history) return { state: "uncertain", reason: "history_unavailable" };
+    let turns: HostTurn[];
+    if (row.state === "accepted") {
+      turns = history.turns.filter((t) => t.turnId === row.turnId);
+      if (turns.length === 0) return { state: "uncertain", reason: "accepted_turn_not_in_history" };
+    } else {
+      if (!row.clientMessageId) return { state: "uncertain", reason: "no_client_message_id" };
+      const prompt = continuationPrompt(row.nonce, row.clientMessageId);
+      turns = history.turns.filter((t) =>
+        t.userMessages.some(
+          (m) => m.text === prompt && (m.clientId === null || m.clientId === row.clientMessageId),
+        ),
+      );
+      if (turns.length === 0) return { state: "uncertain", reason: "no_host_evidence" };
+      if (turns.length > 1) return { state: "uncertain", reason: "multiple_matches" };
+    }
+    const turn = turns[0]!;
+    if (turn.status === "completed") return { state: "completed", turnId: turn.turnId, output: turn.output ?? "" };
+    if (TERMINAL_FAILURE.has(turn.status)) return { state: "failed", turnId: turn.turnId, reason: `turn_${turn.status}` };
+    return { state: "accepted", turnId: turn.turnId };
   }
 
   /** Opens the push stream from the persisted cursor. */
@@ -549,17 +805,60 @@ export class Receiver {
 
   /** The host reports the thread went idle. */
   async onIdle(): Promise<void> {
+    this.wakeIdleWaiters();
     await this.pump();
   }
 
-  /** The host reports a turn finished. */
-  async onTurnCompleted(turnId: string, output: string): Promise<void> {
+  private idleWaiters: Array<() => void> = [];
+
+  private wakeIdleWaiters(): void {
+    if (this.o.host.isIdle(this.sub.thread_id)) for (const wake of this.idleWaiters.splice(0)) wake();
+  }
+
+  /** Resolves true once the host reports the thread idle, false at the bound. */
+  private untilIdle(threadId: string, ms: number): Promise<boolean> {
+    if (this.o.host.isIdle(threadId)) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const wake = () => {
+        clearTimeout(timer);
+        resolve(true);
+      };
+      const timer = setTimeout(() => {
+        this.idleWaiters = this.idleWaiters.filter((w) => w !== wake);
+        resolve(false);
+      }, ms);
+      this.idleWaiters.push(wake);
+    });
+  }
+
+  /** The host reports a turn finished (`status` as the host gives it; absent means completed). */
+  async onTurnCompleted(turnId: string, output: string, status = "completed"): Promise<void> {
     if (this.crashed) throw this.crashed;
-    if (this.o.store.complete(this.sub.thread_id, turnId, output)) {
-      this.o.trace("dispatch_completed", { receiver: this.o.receiverId, turnId });
-      this.hit("after_complete");
-    }
+    this.wakeIdleWaiters();
+    this.settleTurn(this.sub.thread_id, turnId, output, status);
     await this.pump();
+  }
+
+  /**
+   * The one settlement of a host-reported turn end, whichever arrived first:
+   * the completion notification (onTurnCompleted) or the acceptance write
+   * (pass(), from the host's completed-turn cache). Both carry the host's
+   * status, so a failed turn is `failed` in either order.
+   */
+  private settleTurn(threadId: string, turnId: string, output: string, status: string): void {
+    const failed = TERMINAL_FAILURE.has(status);
+    const settled = this.o.store.settleTurn(
+      threadId,
+      turnId,
+      failed ? { state: "failed", reason: `turn_${status}` } : { state: "completed", output },
+    );
+    if (!settled) return;
+    if (failed) {
+      this.o.trace("dispatch_failed", { receiver: this.o.receiverId, turnId, reason: `turn_${status}` });
+      return;
+    }
+    this.o.trace("dispatch_completed", { receiver: this.o.receiverId, turnId });
+    this.hit("after_complete");
   }
 
   /** Serialized: a wake that lands mid-pass runs one more pass, never a concurrent one. */
@@ -590,18 +889,27 @@ export class Receiver {
     store.markReady(sub.thread_id);
     for (const row of store.dispatches(sub.thread_id)) {
       if (row.state !== "ready") continue;
-      if (!store.claim(row.threadId, row.taskId, receiverId)) {
+      const clientMessageId = randomUUID();
+      if (!store.claim(row.threadId, row.taskId, receiverId, clientMessageId)) {
         this.o.trace("claim_lost", { receiver: receiverId, taskId: row.taskId });
         continue;
       }
-      // Rule 6: `dispatching` is durable before the host hears anything.
+      // Rule 6: `dispatching` and its clientMessageId are durable before the host hears anything.
       this.o.trace("dispatch_claimed", { receiver: receiverId, taskId: row.taskId, threadId: row.threadId });
       this.hit("after_claim");
       this.o.trace("turn_start_requested", { receiver: receiverId, taskId: row.taskId, threadId: row.threadId });
       let turnId: string;
       try {
-        ({ turnId } = await this.startTurnBounded(row.threadId, continuationPrompt(row.nonce)));
+        const accepted = this.startTurnBounded(row.threadId, continuationPrompt(row.nonce, clientMessageId), clientMessageId);
+        if (this.o.crashAt === "turn_start_in_flight") {
+          // Die with the RPC in the host's hands and its answer unseen.
+          accepted.catch(() => {});
+          await this.o.host.handedOff?.(clientMessageId);
+          this.hit("turn_start_in_flight");
+        }
+        ({ turnId } = await accepted);
       } catch (err) {
+        if (err instanceof ReceiverCrash) throw err;
         // The host may or may not have started a turn: uncertain, at once,
         // and never retried. The stream loop that called us keeps running.
         const reason = sanitizedReason(err);
@@ -616,22 +924,23 @@ export class Receiver {
       this.hit("after_accept");
       // The completion report may have overtaken the acceptance write.
       const known = host.completedTurns().find((t) => t.turnId === turnId);
-      if (known && store.complete(row.threadId, turnId, known.output)) {
-        this.o.trace("dispatch_completed", { receiver: receiverId, turnId });
-        this.hit("after_complete");
-      }
+      if (known) this.settleTurn(row.threadId, turnId, known.output, known.status);
     }
   }
 
-  private startTurnBounded(threadId: string, text: string): Promise<{ turnId: string }> {
-    const ms = this.o.startTurnTimeoutMs ?? DEFAULT_START_TURN_TIMEOUT_MS;
+  private startTurnBounded(threadId: string, text: string, clientMessageId: string): Promise<{ turnId: string }> {
+    return this.bounded(
+      this.o.host.startTurn(threadId, text, clientMessageId),
+      this.o.startTurnTimeoutMs ?? DEFAULT_START_TURN_TIMEOUT_MS,
+    );
+  }
+
+  private bounded<T>(work: Promise<T>, ms: number): Promise<T> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new StartTurnTimeout()), ms);
     });
-    return Promise.race([this.o.host.startTurn(threadId, text), timeout]).finally(() =>
-      clearTimeout(timer),
-    );
+    return Promise.race([work, timeout]).finally(() => clearTimeout(timer));
   }
 
   async close(): Promise<void> {

@@ -257,15 +257,21 @@ export function createApp(registry: AgentRegistry, opts: CreateAppOptions = {}):
     createHmac("sha256", CREDENTIAL_KEY).update(token).digest("base64url");
 
   const taskEvents = opts.taskEvents
-    ? new TaskEventsHub(registry, opts.taskEvents, {
-        isActive: (principal, credentialId) => {
-          for (const [token, name] of getUserTokens()) {
-            if (name === principal && credentialIdOf(token) === credentialId) return true;
-          }
-          return false;
+    ? new TaskEventsHub(
+        registry,
+        opts.taskEvents,
+        {
+          isActive: (principal, credentialId) => {
+            for (const [token, name] of getUserTokens()) {
+              if (name === principal && credentialIdOf(token) === credentialId) return true;
+            }
+            return false;
+          },
+          hasAny: (principal) => [...getUserTokens().values()].includes(principal),
         },
-        hasAny: (principal) => [...getUserTokens().values()].includes(principal),
-      })
+        // An unreadable replay snapshot reaches get_connection_info's degradedStores.
+        (degradation) => pool.reportDegradation(degradation),
+      )
     : undefined;
 
   /**

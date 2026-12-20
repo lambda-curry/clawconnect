@@ -108,6 +108,26 @@ export function createIsolatedCodexHome(options: IsolatedCodexOptions): Isolated
 type Pending = { resolve: (v: unknown) => void; reject: (e: Error) => void };
 export type CodexNotification = { method: string; params: Record<string, unknown> };
 
+/** One JSON-RPC request written to the app-server's stdin, recorded before any answer. */
+export interface WireAttempt {
+  at: number;
+  method: string;
+  /** Who asked: lets the pilot attribute turn/start and history reads to a scenario and pass. */
+  tag?: string;
+}
+
+/** One turn as the app-server's persisted history reports it (thread/turns/list, itemsView "full"). */
+export interface CodexHistoryTurn {
+  turnId: string;
+  status: "completed" | "inProgress" | "failed" | "interrupted";
+  userMessages: Array<{ clientId: string | null; text: string }>;
+  output: string | null;
+}
+
+/** Bound on one history read: pages of HISTORY_PAGE turns, at most HISTORY_MAX_PAGES of them. */
+const HISTORY_PAGE = 50;
+const HISTORY_MAX_PAGES = 10;
+
 /** A minimal JSON-RPC (JSONL over stdio) client for `codex app-server`. */
 export class CodexAppServer {
   private readonly child: ChildProcessWithoutNullStreams;
@@ -116,6 +136,8 @@ export class CodexAppServer {
   private readonly listeners = new Set<(n: CodexNotification) => void>();
   readonly stderrTail: string[] = [];
   readonly exited: Promise<number | null>;
+  /** Every request attempted on the wire, in order — the host boundary of the zero-poll proof. */
+  readonly wire: WireAttempt[] = [];
 
   constructor(isolated: IsolatedCodexHome) {
     this.child = spawn("codex", ["app-server"], {
@@ -169,8 +191,14 @@ export class CodexAppServer {
     }
   }
 
-  request<T = Record<string, unknown>>(method: string, params: unknown, timeoutMs = 120_000): Promise<T> {
+  request<T = Record<string, unknown>>(
+    method: string,
+    params: unknown,
+    timeoutMs = 120_000,
+    tag?: string,
+  ): Promise<T> {
     const id = this.nextId++;
+    this.wire.push({ at: Date.now(), method, ...(tag ? { tag } : {}) });
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
@@ -188,6 +216,44 @@ export class CodexAppServer {
       });
       this.child.stdin.write(`${JSON.stringify({ id, method, params })}\n`);
     });
+  }
+
+  /**
+   * The thread's persisted history, oldest first, every item loaded. Bounded:
+   * a thread with more than HISTORY_MAX_PAGES pages is reported incomplete
+   * rather than read further. Each page is one recorded wire attempt.
+   */
+  async readHistory(threadId: string, tag?: string): Promise<{ turns: CodexHistoryTurn[]; complete: boolean }> {
+    const turns: CodexHistoryTurn[] = [];
+    let cursor: string | null = null;
+    for (let page = 0; page < HISTORY_MAX_PAGES; page += 1) {
+      const res: {
+        data: Array<{ id: string; status: CodexHistoryTurn["status"]; items: Array<Record<string, unknown>> }>;
+        nextCursor: string | null;
+      } = await this.request(
+        "thread/turns/list",
+        { threadId, itemsView: "full", sortDirection: "asc", limit: HISTORY_PAGE, ...(cursor ? { cursor } : {}) },
+        30_000,
+        tag,
+      );
+      for (const turn of res.data) {
+        const userMessages = turn.items
+          .filter((item) => item.type === "userMessage")
+          .map((item) => ({
+            clientId: typeof item.clientId === "string" ? item.clientId : null,
+            text: ((item.content as Array<{ type?: string; text?: string }> | undefined) ?? [])
+              .filter((c) => c.type === "text" && typeof c.text === "string")
+              .map((c) => c.text)
+              .join(""),
+          }));
+        const replies = turn.items.filter((item) => item.type === "agentMessage" && typeof item.text === "string");
+        const last = replies.at(-1)?.text as string | undefined;
+        turns.push({ turnId: turn.id, status: turn.status, userMessages, output: last?.trim() ?? null });
+      }
+      cursor = res.nextCursor;
+      if (!cursor) return { turns, complete: true };
+    }
+    return { turns, complete: false };
   }
 
   notify(method: string, params?: unknown) {
