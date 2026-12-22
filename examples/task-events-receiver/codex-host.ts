@@ -219,12 +219,16 @@ export class CodexAppServer {
       this.failTransport(new Error("codex app-server exited"));
       return code;
     });
-    createInterface({ input: streams.output }).on("line", (line) => this.onLine(line));
+    createInterface({ input: streams.output })
+      .on("error", onStreamError)
+      .on("line", (line) => this.onLine(line));
     if (streams.errors) {
-      createInterface({ input: streams.errors }).on("line", (line) => {
-        this.stderrTail.push(line);
-        if (this.stderrTail.length > 40) this.stderrTail.shift();
-      });
+      createInterface({ input: streams.errors })
+        .on("error", onStreamError)
+        .on("line", (line) => {
+          this.stderrTail.push(line);
+          if (this.stderrTail.length > 40) this.stderrTail.shift();
+        });
     }
   }
 

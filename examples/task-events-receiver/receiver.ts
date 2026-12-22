@@ -936,6 +936,13 @@ export class Receiver {
         this.o.trace(phase, { ...base, ...outcome, turnId, recovered: true, applied: settled });
       };
       if (row.state === "accepted") {
+        // A completion notification that arrived during the history read is
+        // fresher than a stale `interrupted` snapshot from before it finished.
+        const cached = row.turnId ? cachedFor(row.turnId) : undefined;
+        if (cached) {
+          settleCached(row.turnId!, cached);
+          continue;
+        }
         const terminal =
           (observed.state === "completed" || observed.state === "failed") && !provisional;
         if (terminal) {
@@ -952,12 +959,6 @@ export class Receiver {
               ? "dispatch_completed"
               : "dispatch_failed";
           this.o.trace(phase, { ...base, ...observed, recovered: true, applied: settled });
-          continue;
-        }
-        // A completion notification may have arrived while the history read was in flight.
-        const cached = row.turnId ? cachedFor(row.turnId) : undefined;
-        if (cached) {
-          settleCached(row.turnId!, cached);
           continue;
         }
         const current = store.dispatches(threadId).find((d) => d.taskId === row.taskId);
@@ -992,8 +993,13 @@ export class Receiver {
         });
         continue;
       }
-      const outcome: Parameters<ContinuationStore["recoverClaim"]>[2] =
-        provisional && observed.state === "failed"
+      const cachedObserved = "turnId" in observed ? cachedFor(observed.turnId) : undefined;
+      const outcome: Parameters<ContinuationStore["recoverClaim"]>[2] = cachedObserved &&
+        "turnId" in observed
+        ? cachedObserved.status === "completed"
+          ? { state: "completed", turnId: observed.turnId, output: cachedObserved.output }
+          : { state: "failed", turnId: observed.turnId, reason: `turn_${cachedObserved.status}` }
+        : provisional && observed.state === "failed"
           ? { state: "uncertain", reason: "host_busy", turnId: observed.turnId }
           : observed.state === "uncertain" && readError
             ? { state: "uncertain", reason: readError }
