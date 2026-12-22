@@ -1,8 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
 import {
   closeSync,
-  existsSync,
   fsyncSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -10,7 +10,7 @@ import {
   unlinkSync,
   writeSync,
 } from "node:fs";
-import { open, rename, unlink } from "node:fs/promises";
+import { open, unlink, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import { preserveUnreadableFile, type StoreDegradationSink } from "@clawconnect/core";
 
@@ -22,7 +22,7 @@ import { preserveUnreadableFile, type StoreDegradationSink } from "@clawconnect/
  * Positions are publication sequence numbers, 1-based and gapless within an
  * incarnation (an `epoch`). A cursor names `(epoch, sequence)` and nothing
  * else; it means nothing to another partition, and nothing after the
- * partition's epoch is replaced (a quarantined snapshot, a revoked grant).
+ * partition's epoch is replaced (a quarantined snapshot, a revoked pair).
  *
  * With a `dir`, the journal is one atomically replaced JSON snapshot per
  * partition, and an occurrence is durable BEFORE it is delivered live: a
@@ -34,6 +34,12 @@ import { preserveUnreadableFile, type StoreDegradationSink } from "@clawconnect/
  * times, and `taskId`/`eventId` pairs. The agent is derived from the
  * partition the hub already knows, never read back from disk.
  *
+ * Within the process, ONE journal instance per file: the hub reuses a
+ * journal across partition release and reallocation and hands the same one
+ * to revocation, so every durable operation on a file runs in that one
+ * instance's queue and a released incarnation's in-flight write can never
+ * land after (or beside) a replacement epoch.
+ *
  * A `dir` has exactly ONE producer process at a time. The journal holds the
  * whole snapshot in memory and replaces the file wholesale on every commit,
  * with no lock and no compare-and-swap, so two processes writing the same
@@ -41,7 +47,7 @@ import { preserveUnreadableFile, type StoreDegradationSink } from "@clawconnect/
  * silently invalidating cursors the other already issued. Restarting a
  * producer on the same directory is supported only when the old process has
  * exited first (non-overlapping lifetimes); running two concurrent writers
- * against one directory is unsupported in this pilot.
+ * against one directory is unsupported.
  */
 
 export const EVENT_ID_PREFIX = "task.completed/";
@@ -65,7 +71,7 @@ export interface ReplayEntry {
 
 export interface ReplaySnapshot {
   version: 1;
-  /** Digest of the canonical (principal, agent) grant tuple. */
+  /** Digest of the canonical (principal, agent) pair. */
   partition: string;
   /** Random per partition incarnation; cursors from any other epoch are foreign. */
   epoch: string;
@@ -126,13 +132,33 @@ export function validateSnapshot(raw: unknown, partition: string): ReplaySnapsho
 }
 
 export class ReplayJournal {
-  /** Writes are refused: the previous snapshot could not be preserved, or never persisted. */
+  /**
+   * Writes are refused: an unreadable snapshot is still on disk because it
+   * could not be moved aside, and nothing may overwrite it in place. Only a
+   * successful `invalidate()` (which preserves it first) clears this.
+   */
   blocked = false;
+  /**
+   * The last durable write failed. Writes are still attempted (a completion
+   * already owed may yet land), but the journal is known-unwritable until a
+   * write succeeds again, so nothing new should be routed through it alone.
+   */
+  unwritable = false;
   /** The file on disk is an unreadable snapshot that could not be moved aside; never overwrite it in place. */
   private unpreserved = false;
   private state: ReplaySnapshot;
   private readonly file?: string;
   private tail: Promise<unknown> = Promise.resolve();
+  /** Operations queued or running; the journal is idle at 0. */
+  private queued = 0;
+  /**
+   * Committed positions withheld from every reader in this process: their
+   * authorization was withdrawn after the rename made them durable (see
+   * `suppress`). Stored as sorted, disjoint inclusive `[start, end]` ranges so
+   * consecutive suppressed runs stay compact regardless of `maxEvents`. In
+   * memory only, so a restarted process replays them from disk.
+   */
+  private readonly suppressedRanges: Array<[number, number]> = [];
 
   constructor(
     readonly partition: string,
@@ -142,11 +168,13 @@ export class ReplayJournal {
       onDegraded?: StoreDegradationSink;
       now?: () => number;
       syncDir?: (file: string) => Promise<void>;
+      syncFile?: (handle: FileHandle) => Promise<void>;
     } = {},
   ) {
     this.now = options.now ?? Date.now;
     this.onDegraded = options.onDegraded;
     this.syncDir = options.syncDir ?? syncDirectory;
+    this.syncFile = options.syncFile ?? ((handle) => handle.sync());
     this.state = this.fresh();
     if (!options.dir) return;
     mkdirSync(options.dir, { recursive: true, mode: 0o700 });
@@ -157,6 +185,8 @@ export class ReplayJournal {
   private readonly now: () => number;
   private readonly onDegraded?: StoreDegradationSink;
   private syncDir: (file: string) => Promise<void>;
+  /** Flushes the temp file before it may replace the snapshot. */
+  private syncFile: (handle: FileHandle) => Promise<void>;
 
   get epoch(): string {
     return this.state.epoch;
@@ -166,6 +196,19 @@ export class ReplayJournal {
   }
   get floor(): number {
     return this.state.floor;
+  }
+  /** Takes durable writes as far as this process knows: neither blocked nor known-unwritable. */
+  get writable(): boolean {
+    return !this.blocked && !this.unwritable;
+  }
+  /** Some operation is queued or running. */
+  get busy(): boolean {
+    return this.queued > 0;
+  }
+
+  /** Resolves once nothing is queued or running (re-waiting for work queued meanwhile). */
+  async settled(): Promise<void> {
+    while (this.queued > 0) await this.tail;
   }
 
   cursorOf(sequence: number): string {
@@ -187,32 +230,49 @@ export class ReplayJournal {
   }
 
   private load(file: string): ReplaySnapshot {
-    if (existsSync(file)) {
-      let reason: string;
-      try {
-        const checked = validateSnapshot(JSON.parse(readFileSync(file, "utf8")), this.partition);
-        if (typeof checked !== "string") {
-          this.prune(checked);
-          return checked;
+    let raw: string | undefined;
+    let readReason: string | undefined;
+    try {
+      raw = readFileSync(file, "utf8");
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      // Only confirmed ENOENT proves no snapshot exists at this path. EACCES
+      // (for example, a 0400 directory) can hide a valid or corrupt snapshot
+      // and must never enter fresh-epoch recovery where probe() could overwrite it.
+      if (code !== "ENOENT") {
+        readReason = (err as Error).message;
+      }
+    }
+    if (raw !== undefined || readReason !== undefined) {
+      let reason = readReason;
+      if (raw !== undefined) {
+        try {
+          const checked = validateSnapshot(JSON.parse(raw), this.partition);
+          if (typeof checked !== "string") {
+            this.prune(checked);
+            return checked;
+          }
+          reason = checked;
+        } catch (err) {
+          reason = (err as Error).message;
         }
-        reason = checked;
-      } catch (err) {
-        reason = (err as Error).message;
       }
       // Never overwrite what could not be read: move it aside first, and if
       // even that fails, refuse every write to this partition.
-      if (preserveUnreadableFile(file, "event-replay", reason, this.onDegraded, this.now())) {
+      if (preserveUnreadableFile(file, "event-replay", reason!, this.onDegraded, this.now())) {
         this.blocked = true;
         this.unpreserved = true;
         return this.fresh();
       }
     }
-    // The epoch is durable before any cursor naming it is served.
+    // The epoch is durable before any cursor naming it is served. Nothing
+    // unreadable is in the way any more, so a failed write here is only
+    // `unwritable`: `probe()` (which writes this same snapshot) retries it.
     const initial = this.fresh();
     try {
       writeSnapshotSync(file, initial);
     } catch (err) {
-      this.blocked = true;
+      this.unwritable = true;
       this.degraded(`could not persist a new replay epoch at ${file}: ${(err as Error).message}`);
     }
     return initial;
@@ -240,38 +300,99 @@ export class ReplayJournal {
 
   /** Runs `work` after every earlier write to this partition has settled. */
   private serialize<T>(work: () => Promise<T>): Promise<T> {
+    this.queued += 1;
     const run = this.tail.then(work, work);
-    this.tail = run.catch(() => {});
+    this.tail = run
+      .catch(() => {})
+      .then(() => {
+        this.queued -= 1;
+      });
     return run;
   }
 
   /**
    * Commits one occurrence: durable on disk (when there is a dir) before the
    * returned promise resolves, and only then visible to readers. A failed
-   * write leaves both the file and the in-memory journal as they were.
+   * write leaves both the file and the in-memory journal as they were, and
+   * marks the journal `unwritable` until a later write succeeds.
    * Re-committing an eventId still retained returns the original entry.
+   *
+   * `admit` is the authorization for this commit, asked twice inside the
+   * partition's serialized queue: once before the temp file is written (an
+   * earlier write may have settled while this one waited), and again at the
+   * commit boundary — after the temp file is synced and closed, with NO
+   * await between that answer and the rename that replaces the snapshot. An
+   * authorization withdrawn while the temp file was being written therefore
+   * commits nothing: the temp file is removed, memory is untouched, `then`
+   * never runs, and this resolves undefined. (Withdrawal after the rename
+   * cannot un-commit the occurrence; `then` is where the caller rechecks
+   * before delivering it live.)
    */
-  append(taskId: string, then?: (entry: ReplayEntry) => Promise<void>): Promise<ReplayEntry> {
+  append(
+    taskId: string,
+    then?: (entry: ReplayEntry) => Promise<void>,
+    admit?: () => boolean,
+  ): Promise<ReplayEntry | undefined> {
     return this.serialize(async () => {
       if (this.blocked) throw new Error("task-event replay store is refusing writes (see degradedStores)");
+      if (admit && !admit()) return undefined;
       const eventId = `${EVENT_ID_PREFIX}${taskId}`;
       const existing = this.state.entries.find((e) => e.eventId === eventId);
       if (existing) return existing;
       const entry: ReplayEntry = { sequence: this.state.head + 1, occurredAt: this.now(), eventId, taskId };
       const next: ReplaySnapshot = { ...this.state, head: entry.sequence, entries: [...this.state.entries, entry] };
       this.prune(next);
-      if (this.file) {
-        try {
-          await writeSnapshot(this.file, next, this.syncDir);
-        } catch (err) {
-          this.degraded(`could not persist replay snapshot at ${this.file}: ${(err as Error).message}`);
-          throw err;
-        }
+      if (this.file && !(await this.commit(next, "could not persist replay snapshot", admit))) {
+        return undefined;
       }
       this.state = next;
       await then?.(entry);
       return entry;
     });
+  }
+
+  /**
+   * Rewrites the current snapshot unchanged, to learn whether an
+   * `unwritable` journal can take writes again — including one whose initial
+   * epoch never reached disk, which this write then persists. Resolves true
+   * (and clears `unwritable`) once a write landed; false while it still
+   * cannot, and always false while `blocked`. The failure that set
+   * `unwritable` was already reported, so a failed probe reports nothing more.
+   */
+  probe(): Promise<boolean> {
+    return this.serialize(async () => {
+      if (this.blocked) return false;
+      try {
+        if (this.file) await writeSnapshot(this.file, this.state, this.io());
+      } catch {
+        return false;
+      }
+      this.unwritable = false;
+      return true;
+    });
+  }
+
+  private io(): SnapshotIo {
+    return { syncFile: this.syncFile, syncDir: this.syncDir };
+  }
+
+  /**
+   * One durable snapshot write: success clears `unwritable`, failure sets it,
+   * reports, and rethrows. Resolves false, having written nothing, when
+   * `admit` refuses at the commit boundary.
+   */
+  private async commit(snapshot: ReplaySnapshot, failure: string, admit?: () => boolean): Promise<boolean> {
+    const file = this.file!;
+    let committed: boolean;
+    try {
+      committed = await writeSnapshot(file, snapshot, this.io(), admit);
+    } catch (err) {
+      this.unwritable = true;
+      this.degraded(`${failure} at ${file}: ${(err as Error).message}`);
+      throw err;
+    }
+    if (committed) this.unwritable = false;
+    return committed;
   }
 
   /**
@@ -290,21 +411,35 @@ export class ReplayJournal {
       const next = this.fresh();
       const file = this.file;
       if (file) {
-        if (this.unpreserved && existsSync(file)) {
-          // Reports its own degradation; true means the file is still in place.
-          if (preserveUnreadableFile(file, "event-replay", "still unreadable when its epoch was replaced", this.onDegraded, this.now())) {
-            throw new Error(`could not move the unreadable replay snapshot at ${file} aside; the epoch was not replaced`);
+        if (this.unpreserved) {
+          let absent = false;
+          try {
+            lstatSync(file);
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === "ENOENT") absent = true;
+          }
+          if (!absent) {
+            // Reports its own degradation; true means the file is still in place (or inaccessible).
+            if (
+              preserveUnreadableFile(
+                file,
+                "event-replay",
+                "still unreadable when its epoch was replaced",
+                this.onDegraded,
+                this.now(),
+              )
+            ) {
+              throw new Error(
+                `could not move the unreadable replay snapshot at ${file} aside; the epoch was not replaced`,
+              );
+            }
           }
         }
         this.unpreserved = false;
-        try {
-          await writeSnapshot(file, next, this.syncDir);
-        } catch (err) {
-          this.degraded(`could not persist a replacement replay epoch at ${file}: ${(err as Error).message}`);
-          throw err;
-        }
+        await this.commit(next, "could not persist a replacement replay epoch");
       }
       this.state = next;
+      this.suppressedRanges.length = 0;
       this.blocked = false;
     });
   }
@@ -325,17 +460,22 @@ export class ReplayJournal {
     let truncated = false;
     if (from === null) {
       start = Math.max(Math.min(options.nullStart, head), floor);
-      truncated = options.nullStart < floor;
+      truncated =
+        options.nullStart < floor &&
+        this.countSuppressed(options.nullStart, floor) < floor - options.nullStart;
     } else {
       const sequence = this.sequenceOf(from);
-      if (sequence === undefined || sequence > head || sequence < floor) {
+      if (sequence === undefined || sequence > head) {
         start = floor;
         truncated = true;
+      } else if (sequence < floor) {
+        start = floor;
+        truncated = this.countSuppressed(sequence, floor) < floor - sequence;
       } else {
         start = sequence;
       }
     }
-    let events = entries.filter((e) => e.sequence > start);
+    let events = entries.filter((e) => e.sequence > start && !this.isSuppressed(e.sequence));
     if (options.maxAgeMs !== undefined) {
       const cutoff = this.now() - options.maxAgeMs;
       const young = events.filter((e) => e.occurredAt >= cutoff);
@@ -352,17 +492,95 @@ export class ReplayJournal {
   }
 
   /**
-   * Every occurrence strictly between two positions, for closing a hole in
-   * live delivery — or undefined when ANY of them is no longer retained
-   * (evicted by count or by age), so the hole cannot be closed and the
-   * caller must not advance past `after`. Limits are applied first, exactly
-   * as a resuming `select` would apply them.
+   * Every deliverable occurrence strictly between two positions, for closing
+   * a hole in live delivery — or undefined when ANY owed one is no longer
+   * retained (evicted by count or by age), so the hole cannot be closed and
+   * the caller must not advance past `after`. A suppressed position is
+   * covered, never owed: it is skipped whether or not it is still retained,
+   * and is never a gap. Limits are applied first, exactly as a resuming
+   * `select` would apply them.
    */
   between(after: number, before: number): ReplayEntry[] | undefined {
     this.prune();
-    // Retained entries are exactly floor+1..head, so a full count IS full coverage.
-    const missing = this.state.entries.filter((e) => e.sequence > after && e.sequence < before);
-    return missing.length === Math.max(0, before - after - 1) ? missing : undefined;
+    // Retained entries are exactly floor+1..head, so retained + evicted-suppressed IS full coverage.
+    const retained = this.state.entries.filter((e) => e.sequence > after && e.sequence < before);
+    const evictedUpTo = Math.min(this.state.floor, before - 1);
+    const covered =
+      retained.length + (evictedUpTo > after ? this.countSuppressed(after, evictedUpTo) : 0);
+    if (covered !== Math.max(0, before - after - 1)) return undefined;
+    return retained.filter((e) => !this.isSuppressed(e.sequence));
+  }
+
+  /** Whether any sequence is currently withheld in this process. */
+  get hasSuppressed(): boolean {
+    return this.suppressedRanges.length > 0;
+  }
+
+  /** Snapshot of withheld ranges for preserving suppression across journal retirement in the same process. */
+  suppressedSnapshot(): Array<[number, number]> {
+    return this.suppressedRanges.map(([start, end]) => [start, end]);
+  }
+
+  /** Rehydrates withheld ranges recorded earlier in this process for the same epoch. */
+  restoreSuppressed(ranges: ReadonlyArray<readonly [number, number]>): void {
+    for (const [start, end] of ranges) this.insertSuppressedRange(start, end);
+  }
+
+  /**
+   * Withholds a committed position from every reader in this process: live
+   * gap filling (`between`) and resuming selections (`select`) skip it as
+   * though it were already delivered. For an occurrence whose authorization
+   * was withdrawn after the rename made it durable. Stored as merged inclusive
+   * ranges so consecutive suppressed runs never lose coverage on eviction.
+   */
+  suppress(sequence: number): void {
+    this.insertSuppressedRange(sequence, sequence);
+  }
+
+  private insertSuppressedRange(start: number, end: number): void {
+    const ranges = this.suppressedRanges;
+    let i = 0;
+    while (i < ranges.length && ranges[i]![1] + 1 < start) i += 1;
+    let lo = start;
+    let hi = end;
+    let remove = 0;
+    while (i + remove < ranges.length && ranges[i + remove]![0] <= hi + 1) {
+      const [rLo, rHi] = ranges[i + remove]!;
+      if (rLo < lo) lo = rLo;
+      if (rHi > hi) hi = rHi;
+      remove += 1;
+    }
+    ranges.splice(i, remove, [lo, hi]);
+    const maxRanges = Math.max(this.limits.maxEvents * 4, 1024);
+    if (ranges.length > maxRanges) {
+      ranges.splice(0, ranges.length - maxRanges);
+    }
+  }
+
+  private isSuppressed(sequence: number): boolean {
+    let lo = 0;
+    let hi = this.suppressedRanges.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const [start, end] = this.suppressedRanges[mid]!;
+      if (sequence < start) hi = mid - 1;
+      else if (sequence > end) lo = mid + 1;
+      else return true;
+    }
+    return false;
+  }
+
+  /** Counts suppressed sequences strictly greater than `after` and `<= upTo`. */
+  private countSuppressed(after: number, upTo: number): number {
+    const lo = after + 1;
+    if (upTo < lo || this.suppressedRanges.length === 0) return 0;
+    let count = 0;
+    for (const [start, end] of this.suppressedRanges) {
+      if (end < lo) continue;
+      if (start > upTo) break;
+      count += Math.min(end, upTo) - Math.max(start, lo) + 1;
+    }
+    return count;
   }
 }
 
@@ -374,27 +592,44 @@ function tempName(file: string): string {
   return `${file}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
 }
 
-/** 0600 temp file, fsync, atomic rename, then the directory where that is supported. */
+interface SnapshotIo {
+  syncFile: (handle: FileHandle) => Promise<void>;
+  syncDir: (file: string) => Promise<void>;
+}
+
+/**
+ * 0600 temp file, fsync, atomic rename, then the directory where that is
+ * supported. `admit`, when given, is the commit boundary: asked after the
+ * temp file is durable and closed, and answered and acted on synchronously —
+ * a refusal removes the temp file and resolves false with the snapshot
+ * untouched; an approval renames in the same tick.
+ */
 async function writeSnapshot(
   file: string,
   snapshot: ReplaySnapshot,
-  dirSync: (file: string) => Promise<void> = syncDirectory,
-): Promise<void> {
+  io: SnapshotIo,
+  admit?: () => boolean,
+): Promise<boolean> {
   const temp = tempName(file);
   try {
     const handle = await open(temp, "wx", 0o600);
     try {
       await handle.writeFile(snapshotBytes(snapshot));
-      await handle.sync();
+      await io.syncFile(handle);
     } finally {
       await handle.close();
     }
-    await rename(temp, file);
+    if (admit && !admit()) {
+      await unlink(temp).catch(() => {});
+      return false;
+    }
+    renameSync(temp, file);
   } catch (err) {
     await unlink(temp).catch(() => {});
     throw err;
   }
-  await dirSync(file);
+  await io.syncDir(file);
+  return true;
 }
 
 /** Codes indicating the OS/filesystem does not support fsync on a directory fd. */

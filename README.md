@@ -318,6 +318,34 @@ When a request authenticates with the legacy `PUBLIC_MCP_PASS`, tasks arrive una
 
 If neither env var is set, `/mcp` is open (no gate) — only do that on a private network.
 
+#### Task completion events
+
+The HTTP server also pushes a `task.completed` event (MCP Events, SEP-3415) so
+an idle agent can be woken when its delegated task finishes, without polling.
+It is **on by default** and changes nothing for a caller that never
+subscribes: the tool surface is identical, and an ordinary `run_task` keeps
+every recovery path.
+
+A submission is bound to its listener with an `X-ClawConnect-Event-Binding`
+header — a per-workflow random value, sent on both the event stream and the
+`run_task` — and only becomes live-only when a stream from the same personal
+token with the same binding is already confirmed active.
+
+```env
+CLAWCONNECT_TASK_EVENTS=false            # rollback switch; unset/true = on
+CLAWCONNECT_TASK_EVENTS_AGENTS=builder   # optional canary of registered agent ids
+CLAWCONNECT_TASK_EVENTS_DIR=/var/lib/clawconnect/task-events  # optional durable replay
+```
+
+Invalid values stop the server at startup. A receiver that may have missed an
+event reconciles each outstanding task with one
+`get_task({ taskId, detail: "core" })`, which can find the task only while
+finished-job retention (`CLAWCONNECT_FINISHED_JOB_MAX_COUNT`,
+`CLAWCONNECT_FINISHED_JOB_MAX_AGE_MS`) still holds it; anything but a live
+completion is unresolved and handed to a human. See
+[docs/guides/task-events.md](docs/guides/task-events.md) and the reference
+receiver in [examples/task-events-receiver](examples/task-events-receiver/README.md).
+
 ## Usage
 
 Once configured, your AI agent has access to the MCP tools. Example flow:
@@ -439,6 +467,7 @@ ChatGPT
 | [docs/architecture/runtime-boundary.md](docs/architecture/runtime-boundary.md) | Normative — what ClawConnect owns vs. an embedding host, for optional managed-runtime attachment |
 | [docs/architecture/runtime-registration.md](docs/architecture/runtime-registration.md) | Normative — how a host or operator registers a runtime, and where attachment state survives a restart |
 | [docs/guides/runtime-integration.md](docs/guides/runtime-integration.md) | Guide — implementing `inspect`/`continue`/`detach` for one already-known session |
+| [docs/guides/task-events.md](docs/guides/task-events.md) | Guide — default-on `task.completed` push events, the event binding, replay, and one-shot reconciliation |
 | [docs/decisions/2026-07-27-task-contract.md](docs/decisions/2026-07-27-task-contract.md) | Accepted decision record |
 | [docs/architecture/2026-07-27-multi-client-compatibility.md](docs/architecture/2026-07-27-multi-client-compatibility.md) | Historical implementation record |
 | [docs/architecture/2026-07-27-chatgpt-ui-reconciliation.md](docs/architecture/2026-07-27-chatgpt-ui-reconciliation.md) | Historical design note |

@@ -21,6 +21,7 @@ import { fileURLToPath } from "node:url";
 import { loadAgentRegistry, loadAgentSessionRuntimes } from "@clawconnect/core";
 import type { AgentRegistry } from "@clawconnect/core";
 import { createApp } from "./app.js";
+import { taskEventsFromEnv } from "./task-events-config.js";
 
 // Build identity, resolved at BOOT (see get_connection_info).
 //
@@ -82,7 +83,27 @@ try {
 // reachable — the default install — and every MCP tool behaves identically.
 const agentSessionRuntimes = await loadAgentSessionRuntimes();
 
-const { requestListener } = createApp(registry, { agentSessionRuntimes });
+let taskEventsConfig: ReturnType<typeof taskEventsFromEnv>;
+try {
+  taskEventsConfig = taskEventsFromEnv(
+    process.env,
+    registry.agents.map((a) => a.id),
+  );
+} catch (err) {
+  console.error(`[chatgpt-app] task events: ${(err as Error).message}`);
+  process.exit(1);
+}
+const { summary } = taskEventsConfig;
+console.log(
+  summary.enabled
+    ? `[chatgpt-app] task events enabled (agents=${summary.canary}, replay=${summary.replay})`
+    : "[chatgpt-app] task events disabled",
+);
+
+const { requestListener } = createApp(registry, {
+  agentSessionRuntimes,
+  taskEvents: taskEventsConfig.taskEvents,
+});
 
 const server = createServer(requestListener);
 const port = Number(process.env.PORT || 7331);

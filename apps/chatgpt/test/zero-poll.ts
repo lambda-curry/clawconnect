@@ -7,7 +7,9 @@ import type { RpcRecord } from "./openclaw-fixture.ts";
  * The zero-poll proof, measured at four boundaries that do not share code:
  *
  *   mcp      — every JSON-RPC method that crossed HTTP into ClawConnect,
- *              read off the request bytes by a forwarding proxy;
+ *              read off the request bytes by a forwarding proxy. A task
+ *              read is a poll unless it is one of the scenario's allowed
+ *              one-shot reconciliation reads (see `reconcileReads`);
  *   gateway  — every RPC that reached the OpenClaw socket (the fixture's log);
  *   core     — SessionManager's own count of entries into each path that
  *              reads upstream state on its own initiative;
@@ -66,10 +68,13 @@ export function classifyHostWire(wire: HostWireRecord[], scenario: string) {
     const [kind, owner, who, request] = w.tag?.split("|") ?? [];
     const ours = owner === scenario;
     if (HOST_HISTORY_METHODS.has(w.method)) {
-      historyReads.push(ours && kind === "history" && who ? { pass: who, request: Number(request) } : {});
+      historyReads.push(
+        ours && kind === "history" && who ? { pass: who, request: Number(request) } : {},
+      );
     } else if (w.method === "turn/start") {
       if (ours && kind === "turn" && who === "receiver") turnStartAttempts += 1;
-      else if (!(ours && kind === "turn" && (who === "initial" || who === "warmup"))) unattributedTurnStarts += 1;
+      else if (!(ours && kind === "turn" && (who === "initial" || who === "warmup")))
+        unattributedTurnStarts += 1;
     }
   }
   return { historyReads, turnStartAttempts, unattributedTurnStarts };
@@ -80,6 +85,9 @@ export interface McpCall {
   method: string;
   /** tools/call's tool name. */
   tool?: string;
+  /** get_task's `detail` and `taskId`, so a reconciliation read can be told from a poll. */
+  detail?: string;
+  taskId?: string;
 }
 
 /**
@@ -99,12 +107,22 @@ export async function startMcpCaptureProxy(initialTargetPort: number) {
         try {
           const parsed = JSON.parse(body.toString("utf8")) as unknown;
           for (const msg of Array.isArray(parsed) ? parsed : [parsed]) {
-            const m = msg as { method?: string; params?: { name?: string } };
+            const m = msg as {
+              method?: string;
+              params?: { name?: string; arguments?: { detail?: unknown; taskId?: unknown } };
+            };
             if (!m.method) continue;
+            const args = m.params?.arguments;
             calls.push({
               at: Date.now(),
               method: m.method,
               ...(m.method === "tools/call" ? { tool: m.params?.name } : {}),
+              ...(m.method === "tools/call" && m.params?.name === "get_task"
+                ? {
+                    ...(typeof args?.detail === "string" ? { detail: args.detail } : {}),
+                    ...(typeof args?.taskId === "string" ? { taskId: args.taskId } : {}),
+                  }
+                : {}),
             });
           }
         } catch {
@@ -153,7 +171,13 @@ export async function startMcpCaptureProxy(initialTargetPort: number) {
 export const UNPARSEABLE = "<unparseable>";
 
 /** Tools that read task state — the polling surface events exist to replace. */
-const TASK_READ_TOOLS = new Set(["check_task", "get_task", "list_tasks", "get_session", "list_sessions"]);
+const TASK_READ_TOOLS = new Set([
+  "check_task",
+  "get_task",
+  "list_tasks",
+  "get_session",
+  "list_sessions",
+]);
 /** The only gateway RPCs a live-only submission needs. */
 const GATEWAY_ALLOWED = new Set(["connect", "chat.send"]);
 
@@ -182,6 +206,14 @@ export interface BoundaryCaptures {
    * events/stream and says so.
    */
   evidence?: { mcp?: string[]; gateway?: string[] };
+  /**
+   * How many one-shot reconciliation reads the scenario may make: each a
+   * `get_task` with `detail: "core"` for a distinct task, issued once when a
+   * stream (re)activates with a task still outstanding. Default 0. Any other
+   * task read — another detail, a second read of the same task, or one past
+   * the allowance — is a poll.
+   */
+  reconcileReads?: number;
 }
 
 export interface Violation {
@@ -209,7 +241,8 @@ export function findViolations(c: BoundaryCaptures): Violation[] {
   }
   const seenGateway = new Set(c.gateway.map((rpc) => rpc.method));
   for (const want of evidence.gateway) {
-    if (!seenGateway.has(want)) out.push({ boundary: "evidence", detail: `gateway never saw ${want}` });
+    if (!seenGateway.has(want))
+      out.push({ boundary: "evidence", detail: `gateway never saw ${want}` });
   }
   if (!c.core || CORE_PATHS.some((path) => typeof c.core![path] !== "number")) {
     out.push({ boundary: "evidence", detail: "core counters not attached" });
@@ -220,11 +253,20 @@ export function findViolations(c: BoundaryCaptures): Violation[] {
       detail: `host saw ${c.host.turnStarts} turn/start but ${c.host.turnCompletions} turn/completed`,
     });
   }
+  const reconciled = new Set<string>();
   for (const call of c.mcp) {
-    if (call.method === UNPARSEABLE) out.push({ boundary: "mcp", detail: "unparseable request body" });
+    if (call.method === UNPARSEABLE)
+      out.push({ boundary: "mcp", detail: "unparseable request body" });
     if (call.method === "events/poll") out.push({ boundary: "mcp", detail: "events/poll" });
     if (call.method === "tools/call" && call.tool && TASK_READ_TOOLS.has(call.tool)) {
-      out.push({ boundary: "mcp", detail: `tools/call ${call.tool}` });
+      const reconciliation =
+        call.tool === "get_task" &&
+        call.detail === "core" &&
+        call.taskId !== undefined &&
+        !reconciled.has(call.taskId) &&
+        reconciled.size < (c.reconcileReads ?? 0);
+      if (reconciliation) reconciled.add(call.taskId!);
+      else out.push({ boundary: "mcp", detail: `tools/call ${call.tool}` });
     }
   }
   for (const rpc of c.gateway) {
@@ -246,14 +288,23 @@ export function findViolations(c: BoundaryCaptures): Violation[] {
     });
   }
   if ((c.host.unattributedTurnStarts ?? 0) > 0) {
-    out.push({ boundary: "host", detail: `${c.host.unattributedTurnStarts} unattributed turn/start attempt(s)` });
+    out.push({
+      boundary: "host",
+      detail: `${c.host.unattributedTurnStarts} unattributed turn/start attempt(s)`,
+    });
   }
   const reads = classifyHistoryReads(c.host);
   if (reads.outsideReconciliation > 0) {
-    out.push({ boundary: "hostHistory", detail: `${reads.outsideReconciliation} history read(s) outside restart reconciliation` });
+    out.push({
+      boundary: "hostHistory",
+      detail: `${reads.outsideReconciliation} history read(s) outside restart reconciliation`,
+    });
   }
   if (reads.rereads > 0) {
-    out.push({ boundary: "hostHistory", detail: `${reads.rereads} repeated history read(s) within a reconciliation pass` });
+    out.push({
+      boundary: "hostHistory",
+      detail: `${reads.rereads} repeated history read(s) within a reconciliation pass`,
+    });
   }
   if (reads.passes > (c.host.receiverStarts ?? 0)) {
     out.push({

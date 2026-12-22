@@ -1,6 +1,7 @@
 packages:
   - apps/*
   - packages/*
+  - examples/task-events-receiver
 
 catalog:
   "@modelcontextprotocol/client": 2.6.0

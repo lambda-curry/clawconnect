@@ -10,6 +10,7 @@ COPY apps/chatgpt/package.json apps/chatgpt/
 COPY packages/core/package.json packages/core/
 COPY packages/cli/package.json packages/cli/
 COPY packages/mcp/package.json packages/mcp/
+COPY examples/task-events-receiver/package.json examples/task-events-receiver/
 RUN pnpm install --frozen-lockfile
 
 COPY . .

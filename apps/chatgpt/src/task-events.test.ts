@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -19,20 +19,26 @@ const { createApp } = await import("./app.ts");
 const { TaskEventsHub } = await import("./task-events.ts");
 const { ReplayJournal, partitionDigest } = await import("./task-event-replay.ts");
 const { startOpenClawFixture } = await import("../test/openclaw-fixture.ts");
-const { CRASH_POINTS, ContinuationStore, Receiver, continuationPrompt } = await import(
-  "../test/events-host.ts"
-);
+const { CRASH_POINTS, ContinuationStore, Receiver, snapshotVerdict } = await import("@clawconnect/task-events-receiver");
 const { startMcpCaptureProxy, findViolations, countPolls, classifyHostWire } = await import("../test/zero-poll.ts");
 const { Client, StreamableHTTPClientTransport } = await import("@modelcontextprotocol/client");
 const { z } = await import("zod");
 const { EventsClientExtension } = await import("@modelcontextprotocol/client/ext/events");
 
-type HostPort = import("../test/events-host.ts").HostPort;
-type CrashPoint = import("../test/events-host.ts").CrashPoint;
+type HostPort = import("@clawconnect/task-events-receiver").HostPort;
+type CrashPoint = import("@clawconnect/task-events-receiver").CrashPoint;
 type ReceiverT = InstanceType<typeof Receiver>;
+type FileHandle = import("node:fs/promises").FileHandle;
 
 const TOKENS = { alice: "tok-alice", bob: "tok-bob", carol: "tok-carol" };
 const SHARED = "shared-pass";
+/** The workflow binding every helper sends unless told otherwise; receivers register it too. */
+const BINDING = "test-binding-0123456789";
+const BINDING_HEADER = "X-ClawConnect-Event-Binding";
+
+/** The continuation text: deterministic in the claim id and the key, asking for a reply that names the key. */
+const continuationPrompt = (input: { key: string; clientMessageId: string }) =>
+  `[dispatch ${input.clientMessageId}] Reply with exactly CONTINUED-${input.key} and nothing else.`;
 
 const cleanups: Array<() => unknown> = [];
 afterEach(async () => {
@@ -53,7 +59,8 @@ const until = async (cond: () => boolean, ms = 5_000) => {
 
 async function startStack(
   opts: {
-    taskEvents?: false | import("./task-events.ts").TaskEventsOptions;
+    /** "default" passes nothing, exercising the app's own default (on, every agent). */
+    taskEvents?: "default" | false | import("./task-events.ts").TaskEventsOptions;
     widget?: boolean;
     /** No credential gate at all: every caller is anonymous. */
     open?: boolean;
@@ -88,7 +95,9 @@ async function startStack(
   const app = createApp(registry, {
     jobStoreDir,
     widgetHtmlPath: join(jobStoreDir, "no-widget.html"),
-    ...(opts.taskEvents === false
+    // Most tests narrow eligibility to alice and bob on alpha with the
+    // restrictive grants, so ineligible pairs exist to test against.
+    ...(opts.taskEvents === "default"
       ? {}
       : {
           taskEvents: opts.taskEvents ?? {
@@ -124,9 +133,14 @@ async function mcpClient(
   token?: string,
   events?: InstanceType<typeof EventsClientExtension>,
   version = MODERN,
+  binding: string | null = BINDING,
 ) {
+  const headers: Record<string, string> = {
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...(binding !== null ? { [BINDING_HEADER]: binding } : {}),
+  };
   const transport = new StreamableHTTPClientTransport(new URL(url), {
-    requestInit: token ? { headers: { Authorization: `Bearer ${token}` } } : undefined,
+    requestInit: Object.keys(headers).length ? { headers } : undefined,
   });
   const client = new Client(
     { name: "task-events-test", version: "0.0.0" },
@@ -143,8 +157,10 @@ async function mcpClient(
 
 /**
  * run_task from a client that declared the Events extension on a URL scoped
- * to `agent` — the only kind of request that may submit live-only. `query`
- * overrides the scope; `optIn: false` submits as an ordinary modern client.
+ * to `agent`, carrying the workflow binding — what a live-only submission
+ * needs, alongside a confirmed stream on that binding. `query` overrides the
+ * scope; `optIn: false` submits as an ordinary modern client; `binding: null`
+ * omits the header.
  */
 async function runTask(
   base: string,
@@ -152,13 +168,14 @@ async function runTask(
   agent = "alpha",
   extra: Record<string, unknown> = {},
   version = MODERN,
-  opts: { query?: string; optIn?: boolean } = {},
+  opts: { query?: string; optIn?: boolean; binding?: string | null } = {},
 ) {
   const client = await mcpClient(
     `${base}${opts.query ?? `?agent=${agent}`}`,
     token,
     opts.optIn === false ? undefined : new EventsClientExtension(),
     version,
+    opts.binding === undefined ? BINDING : opts.binding,
   );
   const result = await client.callTool({
     name: "run_task",
@@ -170,7 +187,7 @@ async function runTask(
 }
 
 /**
- * An agent host whose turns complete on their own with the nonce marker, and
+ * An agent host whose turns complete on their own with the key marker, and
  * which keeps a durable-looking history of every turn it started (thread,
  * client message id, exact text, status, output) for restart reconciliation.
  * `attempts` and `historyReads` count calls at the host boundary, whether or
@@ -268,6 +285,8 @@ function receiverFor(
     startTurnTimeoutMs?: number;
     historyTimeoutMs?: number;
     reconcileIdleWaitMs?: number;
+    snapshotTimeoutMs?: number;
+    fetch?: typeof fetch;
   } = {},
 ) {
   const store = new ContinuationStore(dbPath);
@@ -280,8 +299,11 @@ function receiverFor(
     url: `${stack.base}?agent=${opts.agent ?? "alpha"}`,
     token: opts.token ?? TOKENS.alice,
     host,
+    prompt: continuationPrompt,
     trace: (phase, data) => trace.push({ phase, data }),
     crashAt: opts.crashAt,
+    ...(opts.fetch ? { fetch: opts.fetch } : {}),
+    ...(opts.snapshotTimeoutMs ? { snapshotTimeoutMs: opts.snapshotTimeoutMs } : {}),
     ...(opts.startTurnTimeoutMs ? { startTurnTimeoutMs: opts.startTurnTimeoutMs } : {}),
     ...(opts.historyTimeoutMs ? { historyTimeoutMs: opts.historyTimeoutMs } : {}),
     ...(opts.reconcileIdleWaitMs ? { reconcileIdleWaitMs: opts.reconcileIdleWaitMs } : {}),
@@ -294,8 +316,14 @@ function receiverFor(
   return { receiver, store, trace };
 }
 
-function captures(stack: Awaited<ReturnType<typeof startStack>>, host: FakeHost, expectedWakes: number) {
+function captures(
+  stack: Awaited<ReturnType<typeof startStack>>,
+  host: FakeHost,
+  expectedWakes: number,
+  reconcileReads = 0,
+) {
   return {
+    reconcileReads,
     mcp: stack.proxy.calls,
     gateway: stack.fixture.rpcs,
     core: stack.app.pool.forAgent("alpha").sessions.pathCounts(),
@@ -319,23 +347,29 @@ async function armedReceiver(
   stack: Stack,
   host: FakeHost,
   dbPath = newDb(),
-  opts: Parameters<typeof receiverFor>[3] & { threadId?: string; idle?: boolean } = {},
+  opts: Parameters<typeof receiverFor>[3] & { threadId?: string; idle?: boolean; binding?: string } = {},
 ) {
   const r = receiverFor(stack, host, dbPath, opts);
   const key = opts.key ?? "sub-1";
   const threadId = opts.threadId ?? "thread-A";
-  const sub = r.store.registerContinuation({ key, agent: opts.agent ?? "alpha", threadId });
+  const sub = r.store.registerContinuation({
+    key,
+    agent: opts.agent ?? "alpha",
+    threadId,
+    binding: opts.binding ?? BINDING,
+  });
   if (opts.idle !== false) host.idle.set(threadId, true);
   await r.receiver.start();
   return { ...r, sub, key, threadId, dbPath };
 }
 
-/** run_task, bind the answer, release the upstream final. */
+/** run_task, bind the answer, (optionally act), release the upstream final. */
 async function completeTask(
   stack: Stack,
   bind: Array<{ store: InstanceType<typeof ContinuationStore>; receiver: ReceiverT; key?: string }>,
   token = TOKENS.alice,
   extra: Record<string, unknown> = {},
+  beforeRelease?: (taskId: string) => Promise<void>,
 ) {
   const runPromise = stack.fixture.nextRun();
   const taskId = await runTask(stack.base, token, "alpha", extra);
@@ -343,9 +377,45 @@ async function completeTask(
     b.store.bindTask(b.key ?? "sub-1", taskId);
     await b.receiver.onTaskBound();
   }
+  await beforeRelease?.(taskId);
   stack.fixture.releaseFinal(await runPromise, "all done");
   return taskId;
 }
+
+/**
+ * A confirmed push stream for `token` on `agent`, carrying `binding`: what a
+ * live-only submission on the same binding needs to exist first. Resolves
+ * once `active` has arrived.
+ */
+async function openStream(
+  stack: Stack,
+  token = TOKENS.alice,
+  opts: { agent?: string; binding?: string | null; cursor?: string | null } = {},
+) {
+  const events = new EventsClientExtension();
+  const client = await mcpClient(
+    `${stack.base}?agent=${opts.agent ?? "alpha"}`,
+    token,
+    events,
+    MODERN,
+    opts.binding === undefined ? BINDING : opts.binding,
+  );
+  const sub = await events.subscribe<Record<string, unknown>>({
+    name: "task.completed",
+    arguments: { agent: opts.agent ?? "alpha" },
+    delivery: "push",
+    ...(opts.cursor !== undefined ? { cursor: opts.cursor } : {}),
+  });
+  cleanups.push(() => sub.cancel().catch(() => {}));
+  return { sub, client };
+}
+
+/** The core paths a live-only submission skips: all zero means it was live-only. */
+const recoveryCounts = (stack: Stack) => {
+  const { watchdogArmed, reconcileRounds, transcriptRecoveries, terminalRechecks, waitForJobCalls } =
+    stack.app.pool.forAgent("alpha").sessions.pathCounts();
+  return { watchdogArmed, reconcileRounds, transcriptRecoveries, terminalRechecks, waitForJobCalls };
+};
 
 /** The SEP error code a subscribe attempt ends with, whether at subscribe() or on the first read. */
 async function subscribeCode(
@@ -396,12 +466,12 @@ describe("task.completed push events — delivery", () => {
 
     await until(() => store.dispatches("thread-A")[0]?.state === "completed");
     const [dispatch] = store.dispatches("thread-A");
-    expect(dispatch).toMatchObject({ taskId, state: "completed", output: `CONTINUED-${sub.nonce}` });
+    expect(dispatch).toMatchObject({ taskId, state: "completed", output: `CONTINUED-${sub.key}` });
     expect(dispatch!.clientMessageId).toMatch(/^[0-9a-f-]{36}$/);
     expect(host.turnStarts).toEqual([
       {
         threadId: "thread-A",
-        text: continuationPrompt(sub.nonce, dispatch!.clientMessageId!),
+        text: continuationPrompt({ key: sub.key, clientMessageId: dispatch!.clientMessageId! }),
         turnId: "turn-1",
         clientMessageId: dispatch!.clientMessageId,
       },
@@ -464,12 +534,18 @@ describe("task.completed push events — delivery", () => {
     const host = new FakeHost();
     const { receiver, store, trace } = await armedReceiver(stack, host);
     expect(store.subscription("sub-1")!.cursor).not.toBeNull();
-    await receiver.disconnect();
 
-    await completeTask(stack, [{ store, receiver }]);
-    await settle();
+    // Submitted while the stream is confirmed, then the receiver drops off before the task finishes.
+    await completeTask(stack, [{ store, receiver }], TOKENS.alice, {}, () => receiver.disconnect());
+    await until(() => stack.app.taskEvents?.counters.published === 1);
     expect(store.inbox("sub-1")).toHaveLength(0);
-    expect(stack.app.taskEvents?.counters.published).toBe(1);
+    expect(recoveryCounts(stack)).toEqual({
+      watchdogArmed: 0,
+      reconcileRounds: 0,
+      transcriptRecoveries: 0,
+      terminalRechecks: 0,
+      waitForJobCalls: 0,
+    });
 
     await receiver.connect();
     await until(() => store.dispatches("thread-A")[0]?.state === "completed");
@@ -477,7 +553,8 @@ describe("task.completed push events — delivery", () => {
     expect(phases(trace, "replay_gap")).toHaveLength(0);
     expect(host.turnStarts).toHaveLength(1);
     expect(stack.proxy.calls.filter((c) => c.method === "events/stream")).toHaveLength(2);
-    expect(findViolations(captures(stack, host, 1))).toEqual([]);
+    // The reconnect may make its one reconciliation read; the replay or that read wakes it, once.
+    expect(findViolations(captures(stack, host, 1, 1))).toEqual([]);
   });
 });
 
@@ -932,7 +1009,7 @@ describe("task.completed push events — scope and authorization", () => {
     expect(await subscribeCode(`${stack.base}${query}`, token, args)).toBe(code);
   });
 
-  it("a group scope is intersected with the grants, and must resolve to exactly one agent", async () => {
+  it("a scope must name exactly one agent before grants apply: grants never narrow an ambiguous URL", async () => {
     const stack = await startStack({
       taskEvents: {
         grants: [
@@ -943,10 +1020,12 @@ describe("task.completed push events — scope and authorization", () => {
       },
     });
     expect(await subscribeCode(`${stack.base}?group=team`, TOKENS.alice)).toBe(-32602);
-    expect(await subscribeCode(`${stack.base}?group=team`, TOKENS.bob)).toBe("subscribed");
+    // bob is granted only alpha, but the URL still names two agents.
+    expect(await subscribeCode(`${stack.base}?group=team`, TOKENS.bob)).toBe(-32602);
     expect(await subscribeCode(`${stack.base}?agent=beta`, TOKENS.alice, { agent: "beta" })).toBe(
       "subscribed",
     );
+    expect(await subscribeCode(`${stack.base}?agent=beta`, TOKENS.bob, { agent: "beta" })).toBe(-32024);
   });
 
   it("refuses an anonymous caller on an open server", async () => {
@@ -1205,6 +1284,7 @@ describe("task.completed push events — publication resilience", () => {
     cleanups.push(() => process.off("unhandledRejection", onRejection));
 
     const stack = await startStack();
+    await openStream(stack);
     const partitions = (
       stack.app.taskEvents as unknown as {
         partitions: Map<
@@ -1273,6 +1353,8 @@ describe("task.completed push events — replay gaps", () => {
     });
     const host = new FakeHost();
     const { receiver, store, trace } = await armedReceiver(stack, host);
+    // Another confirmed listener on the same workflow vouches for the submissions while the receiver is away.
+    await openStream(stack);
     await receiver.disconnect();
 
     const run1 = stack.fixture.nextRun();
@@ -1367,7 +1449,6 @@ describe("task.completed push events — durable replay across a producer restar
     const dbPath = newDb();
     const first = await armedReceiver(before, host, dbPath);
     const cursorBefore = first.store.subscription("sub-1")!.cursor;
-    await first.receiver.disconnect();
     const emitted: string[] = [];
     const hub = before.app.taskEvents!;
     const publish = hub.publish.bind(hub);
@@ -1375,7 +1456,7 @@ describe("task.completed push events — durable replay across a producer restar
       await publish(...args);
       emitted.push(args[2]);
     };
-    const taskId = await completeTask(before, [first]);
+    const taskId = await completeTask(before, [first], TOKENS.alice, {}, () => first.receiver.disconnect());
     await until(() => emitted.length === 1);
     before.app.pool.closeAll();
 
@@ -1466,11 +1547,15 @@ describe("task.completed push events — durable replay across a producer restar
   it("an unreadable snapshot is preserved aside and reported in get_connection_info's degradedStores", async () => {
     const dir = replayDir();
     const seed = await startStack({ taskEvents: durable(dir) });
+    // Partitions are allocated lazily: an events/list is what creates one (and its snapshot).
+    expect(await rawCode(`${seed.base}?agent=alpha`, TOKENS.alice, "events/list", {})).toBe("ok");
     seed.app.pool.closeAll();
     const [file] = readdirSync(dir).filter((f) => f.endsWith(".json"));
     writeFileSync(join(dir, file!), "{torn");
 
     const stack = await startStack({ taskEvents: durable(dir) });
+    expect(stack.app.pool.storeHealth().filter((d) => d.kind === "event-replay")).toHaveLength(0);
+    expect(await rawCode(`${stack.base}?agent=alpha`, TOKENS.alice, "events/list", {})).toBe("ok");
     const degraded = stack.app.pool.storeHealth().filter((d) => d.kind === "event-replay");
     expect(degraded).toHaveLength(1);
     expect(readFileSync(degraded[0]!.preservedAs!, "utf8")).toBe("{torn");
@@ -1516,11 +1601,14 @@ describe("task.completed push events — stream middleware ordering", () => {
       isActive: () => opts.active?.() ?? true,
       hasAny: () => true,
     });
+    type HarnessPartition = { journal: import("./task-event-replay.ts").ReplayJournal; handle: { emit: (...a: unknown[]) => Promise<void> } };
     const internals = hub as unknown as {
-      partitions: Map<string, { journal: import("./task-event-replay.ts").ReplayJournal; handle: { emit: (...a: unknown[]) => Promise<void> } }>;
+      partitionFor: (principal: string, agent: string) => HarnessPartition | undefined;
       stream: (p: unknown, req: unknown, ctx: unknown, next: (req: unknown, ctx: { mcpReq: { notify: (n: unknown) => Promise<void> } }) => Promise<unknown>) => Promise<unknown>;
     };
-    const partition = [...internals.partitions.values()][0]!;
+    expect(hub.partitionCount).toBe(0);
+    // What a validated events/stream does first: allocate the pair's partition.
+    const partition = internals.partitionFor("alice", "alpha")!;
     // Live fan-out is simulated below, so the SDK's own emit is a no-op here.
     vi.spyOn(partition.handle, "emit").mockResolvedValue(undefined);
     const wire: Array<{ method: string; params: Record<string, unknown> }> = [];
@@ -1695,8 +1783,148 @@ describe("task.completed push events — stream middleware ordering", () => {
   });
 });
 
+describe("task.completed push events — confirmed-active eligibility", () => {
+  // The same stand-in for the SDK's stream as the ordering tests, rebuilt here so each case owns its writes.
+  const SUB_META = { "io.modelcontextprotocol/subscriptionId": 7 };
+  const active = { method: "notifications/events/active", params: { cursor: null, truncated: false, heartbeatMs: 30_000, _meta: SUB_META } };
+  function stand(write?: (n: { method: string }) => Promise<void>, replay?: { maxEvents?: number }) {
+    const registry = {
+      default: "alpha",
+      source: "env" as const,
+      agents: [{ id: "alpha", url: "ws://unused", password: "pw", openclawAgentId: "main" }],
+      groups: {},
+      groupLabels: {},
+    };
+    const hub = new TaskEventsHub(registry, replay ? { replay } : {}, { isActive: () => true, hasAny: () => true });
+    const internals = hub as unknown as {
+      partitionFor: (principal: string, agent: string) => {
+        open: Map<string, { credentialId: string; bindingId?: string; activated: boolean }>;
+        handle: { emit: (...a: unknown[]) => Promise<void> };
+      };
+      streams: { getStore: () => { subscriptionId?: string; bindingId?: string } | undefined };
+      stream: (p: unknown, req: unknown, ctx: unknown, next: (req: unknown, ctx: { mcpReq: { notify: (n: unknown) => Promise<void> } }) => Promise<unknown>) => Promise<unknown>;
+    };
+    const partition = internals.partitionFor("alice", "alpha");
+    vi.spyOn(partition.handle, "emit").mockResolvedValue(undefined);
+    const request = new AbortController();
+    const ctx = {
+      http: { authInfo: { extra: { identity: { user: "alice" }, credentialId: "cred-a", eventBindingId: "bind-1" } } },
+      mcpReq: { signal: request.signal, notify: async (n: { method: string }) => { await write?.(n); } },
+    };
+    const open = (body: (notify: (n: unknown) => Promise<void>) => Promise<void>) =>
+      internals.stream(partition, { method: "events/stream", params: { name: "task.completed", cursor: null } }, ctx, async (_req, inner) => {
+        // What the SDK's onSubscribe does first: register the stream, unconfirmed.
+        const state = internals.streams.getStore()!;
+        state.subscriptionId = "sub-7";
+        partition.open.set("sub-7", { credentialId: "cred-a", ...(state.bindingId ? { bindingId: state.bindingId } : {}), activated: false });
+        await body(inner.mcpReq.notify);
+        return {};
+      });
+    const submission = (over: Partial<import("./task-events.ts").SubmissionRequest> = {}) =>
+      hub.liveOnlyFor(
+        {
+          era: "modern",
+          identity: { user: "alice" },
+          credentialId: "cred-a",
+          url: new URL("http://localhost/mcp?agent=alpha"),
+          clientExtensions: ["io.modelcontextprotocol/events"],
+          bindingId: "bind-1",
+          ...over,
+        },
+        "alpha",
+      );
+    return { hub, partition, open, submission, request };
+  }
+
+  it("a stream vouches only once its active write has resolved, and stops the moment the stream ends", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const s = stand(async (n) => {
+      if (n.method === "notifications/events/active") await gate;
+    });
+    const seen: Array<string> = [];
+    await s.open(async (notify) => {
+      seen.push(s.submission() ? "live-only" : "ordinary");
+      const activating = notify(active);
+      await settle(10);
+      seen.push(s.submission() ? "live-only" : "ordinary");
+      release();
+      await activating;
+      seen.push(s.submission() ? "live-only" : "ordinary");
+    });
+    seen.push(s.submission() ? "live-only" : "ordinary");
+    expect(seen).toEqual(["ordinary", "ordinary", "live-only", "ordinary"]);
+    expect(s.partition.open.size).toBe(0);
+  });
+
+  it("a failed activation write never vouches and withdraws the stream", async () => {
+    const s = stand(async (n) => {
+      if (n.method === "notifications/events/active") throw new Error("write failed");
+    });
+    await expect(s.open(async (notify) => notify(active))).rejects.toThrow("write failed");
+    expect(s.partition.open.size).toBe(0);
+    expect(s.submission()).toBeUndefined();
+  });
+
+  it("an abort after activation withdraws the stream at once", async () => {
+    const s = stand();
+    await s.open(async (notify) => {
+      await notify(active);
+      expect(s.submission()).toBeDefined();
+      s.request.abort();
+      expect(s.submission()).toBeUndefined();
+    });
+  });
+
+  it("a gap that ends the stream withdraws it before the error surfaces", async () => {
+    const s = stand(undefined, { maxEvents: 1 });
+    let during: unknown = "unset";
+    await expect(
+      s.open(async (notify) => {
+        await notify(active);
+        await s.hub.publish("alice", "alpha", "t1");
+        await s.hub.publish("alice", "alpha", "t2");
+        await notify({
+          method: "notifications/events/event",
+          params: { eventId: "task.completed/t2", name: "task.completed", timestamp: new Date().toISOString(), data: { taskId: "t2" }, _meta: { "clawconnect.internal/sequence": 2, ...SUB_META } },
+        }).catch((err: unknown) => {
+          during = s.submission();
+          throw err;
+        });
+      }),
+    ).rejects.toThrow(/evicted before delivery/);
+    expect(during).toBeUndefined();
+  });
+
+  it("a revocation withdraws an activated stream", async () => {
+    const s = stand();
+    await s.open(async (notify) => {
+      await notify(active);
+      expect(s.submission()).toBeDefined();
+      await s.hub.revoke("alice", "alpha");
+      expect(s.submission()).toBeUndefined();
+    });
+  });
+
+  it.each([
+    ["no binding on the call", { bindingId: undefined }],
+    ["a different binding", { bindingId: "bind-2" }],
+    ["another credential of the same principal", { credentialId: "cred-b" }],
+    ["a call that did not declare Events", { clientExtensions: [] }],
+    ["the legacy era", { era: "legacy" as const }],
+    ["an unscoped URL", { url: new URL("http://localhost/mcp") }],
+  ])("an activated stream does not vouch for %s", async (_label, over) => {
+    const s = stand();
+    await s.open(async (notify) => {
+      await notify(active);
+      expect(s.submission()).toBeDefined();
+      expect(s.submission(over as Partial<import("./task-events.ts").SubmissionRequest>)).toBeUndefined();
+    });
+  });
+});
+
 describe("task.completed push events — compatibility", () => {
-  it("off by default: events/* is method-not-found and run_task keeps transcript recovery", async () => {
+  it("the explicit off switch: events/* is method-not-found and run_task keeps transcript recovery", async () => {
     const stack = await startStack({ taskEvents: false });
     expect(stack.app.taskEvents).toBeUndefined();
     expect(await rawCode(`${stack.base}?agent=alpha`, TOKENS.alice, "events/list", {})).toBe(-32601);
@@ -1744,6 +1972,8 @@ describe("task.completed push events — compatibility", () => {
         ],
       },
     });
+    // A confirmed stream on the same binding exists, so the gate under test is the only one missing.
+    await openStream(stack);
     const runPromise = stack.fixture.nextRun();
     const taskId = await runTask(stack.base, TOKENS.alice, "alpha", {}, MODERN, { query, optIn });
     const sessions = stack.app.pool.forAgent("alpha").sessions;
@@ -1760,6 +1990,7 @@ describe("task.completed push events — compatibility", () => {
 
   it("positive control: the same caller, scoped and opted in, submits live-only", async () => {
     const stack = await startStack();
+    await openStream(stack);
     const runPromise = stack.fixture.nextRun();
     await runTask(stack.base, TOKENS.alice);
     stack.fixture.releaseFinal(await runPromise, "done");
@@ -2050,7 +2281,7 @@ describe("phase 2 sign-off regressions", () => {
                 turnId: "turn-race",
                 status: snapshotStatus,
                 output: null,
-                userMessages: [{ clientId: clientMessageId, text: continuationPrompt(sub.nonce, clientMessageId) }],
+                userMessages: [{ clientId: clientMessageId, text: continuationPrompt({ key: sub.key, clientMessageId }) }],
               },
             ],
           };
@@ -2063,6 +2294,7 @@ describe("phase 2 sign-off regressions", () => {
         url: `${stack.base}?agent=alpha`,
         token: TOKENS.alice,
         host,
+        prompt: continuationPrompt,
         trace: (phase, data) => trace.push({ phase, data }),
         reconcileIdleWaitMs: 20,
       });
@@ -2071,15 +2303,15 @@ describe("phase 2 sign-off regressions", () => {
       const starting = receiverRef.start();
       await readEntered;
       // Completion arrives while readHistory() is still in flight.
-      done.push({ threadId: "thread-A", turnId: "turn-race", output: `CONTINUED-${sub.nonce}`, status: "completed" });
-      await receiverRef.onTurnCompleted("turn-race", `CONTINUED-${sub.nonce}`, "completed");
+      done.push({ threadId: "thread-A", turnId: "turn-race", output: `CONTINUED-${sub.key}`, status: "completed" });
+      await receiverRef.onTurnCompleted("turn-race", `CONTINUED-${sub.key}`, "completed");
       finishRead();
       await starting;
 
       const row = store.dispatches("thread-A")[0]!;
       expect(row.state).toBe("completed");
       expect(row.turnId).toBe("turn-race");
-      expect(row.output).toBe(`CONTINUED-${sub.nonce}`);
+      expect(row.output).toBe(`CONTINUED-${sub.key}`);
       expect(phases(trace, "dispatch_completed")).toHaveLength(1);
     },
   );
@@ -2135,6 +2367,7 @@ describe("phase 2 sign-off regressions", () => {
       url: `${stack.base}?agent=alpha`,
       token: TOKENS.alice,
       host,
+      prompt: continuationPrompt,
       trace: (phase, data) => trace.push({ phase, data }),
       reconcileIdleWaitMs: 20,
     });
@@ -2142,8 +2375,8 @@ describe("phase 2 sign-off regressions", () => {
 
     const starting = receiver.start();
     await readEntered;
-    done.push({ threadId: "thread-A", turnId: "turn-acc", output: `CONTINUED-${sub.nonce}`, status: "completed" });
-    await receiver.onTurnCompleted("turn-acc", `CONTINUED-${sub.nonce}`, "completed");
+    done.push({ threadId: "thread-A", turnId: "turn-acc", output: `CONTINUED-${sub.key}`, status: "completed" });
+    await receiver.onTurnCompleted("turn-acc", `CONTINUED-${sub.key}`, "completed");
     finishRead();
     await starting;
 
@@ -2246,5 +2479,1001 @@ describe("phase 2 sign-off regressions", () => {
     await closed;
     await settle(20);
     await expect(proxy.release(run, 2_000)).rejects.toThrow(/closed/);
+  });
+});
+
+describe("task.completed push events — default-on eligibility and lazy partitions", () => {
+  const hubInternals = (stack: Stack) =>
+    stack.app.taskEvents as unknown as {
+      partitions: Map<string, { principal: string; agent: string; open: Map<string, { activated: boolean }> }>;
+      partitionFor: (principal: string, agent: string) => unknown;
+    };
+  /** Whether the job store holds a record for this task (live-only jobs are never written). */
+  const persisted = (stack: Stack, taskId: string) => {
+    try {
+      return readFileSync(join(stack.jobStoreDir, "alpha.json"), "utf8").includes(taskId);
+    } catch {
+      return false;
+    }
+  };
+  /** Submits once and reports how the core treated it: the recovery paths it armed and whether it persisted the job. */
+  async function submitted(stack: Stack, token: string, opts: Parameters<typeof runTask>[5] = {}) {
+    const before = recoveryCounts(stack).watchdogArmed;
+    const taskId = await runTask(stack.base, token, "alpha", {}, MODERN, opts);
+    return { taskId, watchdogArmed: recoveryCounts(stack).watchdogArmed - before, persisted: persisted(stack, taskId) };
+  }
+  function tokensFile(contents: unknown) {
+    const dir = mkdtempSync(join(tmpdir(), "clawconnect-tokens-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const file = join(dir, "tokens.json");
+    writeFileSync(file, JSON.stringify(contents));
+    return {
+      file,
+      replace(next: unknown) {
+        writeFileSync(file, JSON.stringify(next));
+        utimesSync(file, new Date(), new Date(Date.now() + 5_000));
+      },
+    };
+  }
+
+  it("is on by default for every personal token on every registered agent, and allocates nothing up front", async () => {
+    const stack = await startStack({ taskEvents: "default" });
+    const hub = stack.app.taskEvents!;
+    expect(hub).toBeDefined();
+    expect(hub.partitionCount).toBe(0);
+
+    expect(await subscribeCode(`${stack.base}?agent=beta`, TOKENS.carol, { agent: "beta" })).toBe("subscribed");
+    expect(await subscribeCode(`${stack.base}?agent=alpha`, TOKENS.alice)).toBe("subscribed");
+    expect(hub.partitionCount).toBe(2);
+    expect(hub.counters.partitionsCreated).toBe(2);
+    expect(await subscribeCode(`${stack.base}?agent=alpha`, SHARED)).toBe(-32024);
+    // Without the grants narrowing it, a two-agent group is ambiguous rather than silently picked.
+    expect(await subscribeCode(`${stack.base}?group=team`, TOKENS.alice)).toBe(-32602);
+    expect(hub.partitionCount).toBe(2);
+  });
+
+  it("ordinary run_task and get_task from an eligible caller allocate no partition", async () => {
+    const stack = await startStack({ taskEvents: "default" });
+    const runPromise = stack.fixture.nextRun();
+    const { taskId, watchdogArmed, persisted: wasPersisted } = await submitted(stack, TOKENS.alice);
+    const client = await mcpClient(`${stack.base}?agent=alpha`, TOKENS.alice, new EventsClientExtension());
+    const got = await client.callTool({ name: "get_task", arguments: { taskId, detail: "core" } });
+    expect((got.structuredContent as { taskId?: string }).taskId).toBe(taskId);
+    stack.fixture.releaseFinal(await runPromise, "done");
+
+    expect(stack.app.taskEvents!.partitionCount).toBe(0);
+    expect(stack.app.taskEvents!.counters.partitionsCreated).toBe(0);
+    // No stream, so no listener: the submission kept every recovery path.
+    expect(watchdogArmed).toBe(1);
+    expect(wasPersisted).toBe(true);
+    expect(stack.proxy.calls.some((c) => c.method === "server/discover")).toBe(true);
+  });
+
+  it("the canary serves only the agents it names", async () => {
+    const stack = await startStack({ taskEvents: { agents: ["beta"] } });
+    expect(await subscribeCode(`${stack.base}?agent=alpha`, TOKENS.alice)).toBe(-32024);
+    expect(await subscribeCode(`${stack.base}?agent=beta`, TOKENS.alice, { agent: "beta" })).toBe("subscribed");
+    // An eligible-looking stream on alpha cannot exist, so alpha submissions stay ordinary.
+    await expect(openStream(stack)).rejects.toMatchObject({ code: -32024 });
+    expect((await submitted(stack, TOKENS.alice)).watchdogArmed).toBe(1);
+  });
+
+  it("rejects a canary or grant list that could not serve anything", async () => {
+    const registry = {
+      default: "alpha",
+      source: "env" as const,
+      agents: [{ id: "alpha", url: "ws://unused", password: "pw", openclawAgentId: "main" }],
+      groups: {},
+      groupLabels: {},
+    };
+    const credentials = { isActive: () => true, hasAny: () => true };
+    expect(() => new TaskEventsHub(registry, { agents: [] }, credentials)).toThrow(TypeError);
+    expect(() => new TaskEventsHub(registry, { agents: ["nope"] }, credentials)).toThrow(/unknown agent/);
+    expect(() => new TaskEventsHub(registry, { grants: [] }, credentials)).toThrow(TypeError);
+  });
+
+  it.each([
+    ["a missing binding", { binding: null }],
+    ["a different binding", { binding: "another-binding-0123" }],
+  ] as const)("%s on run_task falls back to an ordinary submission", async (_label, opts) => {
+    const stack = await startStack();
+    await openStream(stack);
+    const result = await submitted(stack, TOKENS.alice, opts);
+    expect(result).toMatchObject({ watchdogArmed: 1, persisted: true });
+  });
+
+  it("the matching binding on a confirmed stream submits live-only: no watchdog, no job record", async () => {
+    const stack = await startStack();
+    await openStream(stack);
+    const runPromise = stack.fixture.nextRun();
+    const result = await submitted(stack, TOKENS.alice);
+    expect(result).toMatchObject({ watchdogArmed: 0, persisted: false });
+    stack.fixture.releaseFinal(await runPromise, "done");
+    await until(() => stack.app.taskEvents!.counters.published === 1);
+    expect(recoveryCounts(stack)).toEqual({
+      watchdogArmed: 0,
+      reconcileRounds: 0,
+      transcriptRecoveries: 0,
+      terminalRechecks: 0,
+      waitForJobCalls: 0,
+    });
+  });
+
+  it("a malformed binding is rejected before anything is submitted", async () => {
+    const stack = await startStack();
+    await expect(
+      mcpClient(`${stack.base}?agent=alpha`, TOKENS.alice, new EventsClientExtension(), MODERN, "has spaces in it!!"),
+    ).rejects.toThrow();
+    expect(stack.fixture.rpcs.filter((r) => r.method === "chat.send")).toHaveLength(0);
+    expect(stack.app.taskEvents!.partitionCount).toBe(0);
+  });
+
+  it("the same binding from another token of the same principal does not vouch", async () => {
+    const tokens = tokensFile([
+      { name: "alice", token: "tok-alice-a" },
+      { name: "alice", token: "tok-alice-b" },
+    ]);
+    const stack = await startStack({ tokensFile: tokens.file });
+    await openStream(stack, "tok-alice-a");
+    expect(await submitted(stack, "tok-alice-b")).toMatchObject({ watchdogArmed: 1, persisted: true });
+  });
+
+  it("a closed stream no longer vouches", async () => {
+    const stack = await startStack();
+    const { sub } = await openStream(stack);
+    const open = () => [...hubInternals(stack).partitions.values()][0]!.open;
+    expect([...open().values()].map((s) => s.activated)).toEqual([true]);
+    await sub.cancel();
+    await until(() => open().size === 0);
+    expect(await submitted(stack, TOKENS.alice)).toMatchObject({ watchdogArmed: 1, persisted: true });
+  });
+
+  it("a revoked credential cannot publish its completion through another token of the same principal", async () => {
+    const tokens = tokensFile([
+      { name: "alice", token: "tok-alice-a" },
+      { name: "alice", token: "tok-alice-b" },
+    ]);
+    const stack = await startStack({ tokensFile: tokens.file });
+    await openStream(stack, "tok-alice-a");
+    const runPromise = stack.fixture.nextRun();
+    expect(await submitted(stack, "tok-alice-a")).toMatchObject({ watchdogArmed: 0, persisted: false });
+
+    tokens.replace([{ name: "alice", token: "tok-alice-b" }]);
+    // Any request reloads the token file; alice still holds tok-alice-b.
+    await mcpClient(`${stack.base}?agent=alpha`, "tok-alice-b");
+    stack.fixture.releaseFinal(await runPromise, "done");
+    await until(() => stack.app.taskEvents!.counters.publishRefused === 1);
+    expect(stack.app.taskEvents!.counters.published).toBe(0);
+  });
+
+  it("a completion callback from a released partition incarnation publishes nothing", async () => {
+    const stack = await startStack();
+    await openStream(stack);
+    const runPromise = stack.fixture.nextRun();
+    expect(await submitted(stack, TOKENS.alice)).toMatchObject({ watchdogArmed: 0 });
+    const internals = hubInternals(stack);
+    internals.partitions.clear();
+    internals.partitionFor("alice", "alpha");
+    stack.fixture.releaseFinal(await runPromise, "done");
+    await until(() => stack.app.taskEvents!.counters.publishRefused === 1);
+    expect(stack.app.taskEvents!.counters.published).toBe(0);
+  });
+
+  it("revalidation releases the partitions of principals with no credential, never one serving a live stream", async () => {
+    const tokens = tokensFile({ alice: "tok-alice", bob: "tok-bob" });
+    const stack = await startStack({ tokensFile: tokens.file, taskEvents: "default" });
+    expect(await rawCode(`${stack.base}?agent=alpha`, "tok-bob", "events/list", {})).toBe("ok");
+    const alice = await openStream(stack, "tok-alice");
+    const next = alice.sub[Symbol.asyncIterator]().next();
+    expect(stack.app.taskEvents!.partitionCount).toBe(2);
+
+    tokens.replace({ alice: "tok-alice" });
+    await mcpClient(`${stack.base}?agent=alpha`, "tok-alice");
+    await until(() => stack.app.taskEvents!.partitionCount === 1);
+    expect(stack.app.taskEvents!.counters.partitionsReleased).toBe(1);
+    expect([...hubInternals(stack).partitions.values()].map((p) => p.principal)).toEqual(["alice"]);
+
+    const runPromise = stack.fixture.nextRun();
+    const taskId = await runTask(stack.base, "tok-alice");
+    stack.fixture.releaseFinal(await runPromise, "done");
+    expect((await next).value?.data).toMatchObject({ taskId });
+  });
+});
+
+describe("task.completed push events — review regressions", () => {
+  type JournalT = InstanceType<typeof ReplayJournal>;
+  const internals = (stack: Stack) =>
+    stack.app.taskEvents as unknown as {
+      partitions: Map<string, { principal: string; agent: string; journal: JournalT; open: Map<string, unknown> }>;
+    };
+  const onlyPartition = (stack: Stack) => [...internals(stack).partitions.values()][0]!;
+  const openCount = (stack: Stack) =>
+    [...internals(stack).partitions.values()].reduce((n, p) => n + p.open.size, 0);
+  const persisted = (stack: Stack, taskId: string) => {
+    try {
+      return readFileSync(join(stack.jobStoreDir, "alpha.json"), "utf8").includes(taskId);
+    } catch {
+      return false;
+    }
+  };
+  async function submitted(stack: Stack, token: string, opts: Parameters<typeof runTask>[5] = {}) {
+    const before = recoveryCounts(stack).watchdogArmed;
+    const taskId = await runTask(stack.base, token, "alpha", {}, MODERN, opts);
+    return { taskId, watchdogArmed: recoveryCounts(stack).watchdogArmed - before, persisted: persisted(stack, taskId) };
+  }
+  function tokensFile(contents: unknown) {
+    const dir = mkdtempSync(join(tmpdir(), "clawconnect-tokens-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const file = join(dir, "tokens.json");
+    writeFileSync(file, JSON.stringify(contents));
+    return {
+      file,
+      replace(next: unknown) {
+        writeFileSync(file, JSON.stringify(next));
+        utimesSync(file, new Date(), new Date(Date.now() + 5_000));
+      },
+    };
+  }
+  /** Settles with the stream's first event's taskId, or its terminal error code. */
+  const firstOf = (sub: { [Symbol.asyncIterator](): AsyncIterator<{ data: Record<string, unknown> }> }) =>
+    sub[Symbol.asyncIterator]()
+      .next()
+      .then(
+        (r) => ({ taskId: r.value?.data.taskId }),
+        (err: { code: number }) => ({ code: err.code }),
+      );
+
+  it("a revocation that cannot even open the replay store stays pending, and a retry replaces the epoch", async () => {
+    const parent = mkdtempSync(join(tmpdir(), "clawconnect-revoke-open-"));
+    cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
+    const dir = join(parent, "replay");
+    const limits = { maxEvents: 256, maxAgeMs: 15 * 60_000 };
+    // An earlier process persisted an occurrence; this one never allocates the pair.
+    const seeded = new ReplayJournal(partitionDigest("alice", "alpha"), limits, { dir });
+    await seeded.append("task-before-revocation");
+    const oldEpoch = seeded.epoch;
+    const oldCursor = seeded.cursorOf(0);
+    const registry = {
+      default: "alpha",
+      source: "env" as const,
+      agents: [{ id: "alpha", url: "ws://unused", password: "pw", openclawAgentId: "main" }],
+      groups: {},
+      groupLabels: {},
+    };
+    const hub = new TaskEventsHub(registry, { replayStoreDir: dir }, { isActive: () => true, hasAny: () => true });
+
+    renameSync(dir, `${dir}.away`);
+    writeFileSync(dir, "not a directory");
+    await expect(hub.revoke("alice", "alpha")).rejects.toThrow();
+
+    unlinkSync(dir);
+    renameSync(`${dir}.away`, dir);
+    await hub.revoke("alice", "alpha");
+
+    const reopened = new ReplayJournal(partitionDigest("alice", "alpha"), limits, { dir });
+    expect(reopened.epoch).not.toBe(oldEpoch);
+    expect(reopened.head).toBe(0);
+    const selection = reopened.select(oldCursor, { nullStart: reopened.head });
+    expect(selection.truncated).toBe(true);
+    expect(selection.events).toEqual([]);
+  });
+
+  it("a completion queued behind an earlier journal write publishes nothing once its credential is withdrawn", async () => {
+    const tokens = tokensFile([
+      { name: "alice", token: "tok-alice-a" },
+      { name: "alice", token: "tok-alice-b" },
+    ]);
+    const stack = await startStack({ tokensFile: tokens.file, taskEvents: "default" });
+    const a = await openStream(stack, "tok-alice-a");
+    const b = await openStream(stack, "tok-alice-b", { binding: "binding-for-b-0123456789" });
+    const aFirst = firstOf(a.sub as never);
+    const bFirst = firstOf(b.sub as never);
+    const partition = onlyPartition(stack);
+    expect(partition.open.size).toBe(2);
+
+    // Hold the partition's write queue with an earlier operation.
+    let release!: () => void;
+    const journal = partition.journal as unknown as {
+      serialize: (work: () => Promise<void>) => Promise<void>;
+      append: JournalT["append"];
+    };
+    void journal.serialize(() => new Promise<void>((r) => (release = r)));
+    let appends = 0;
+    const append = journal.append.bind(journal);
+    journal.append = (...args) => {
+      appends += 1;
+      return append(...args);
+    };
+
+    const runPromise = stack.fixture.nextRun();
+    expect(await submitted(stack, "tok-alice-a")).toMatchObject({ watchdogArmed: 0, persisted: false });
+    stack.fixture.releaseFinal(await runPromise, "done");
+    // The completion passed every check up front and now waits in the queue.
+    await until(() => appends === 1);
+
+    tokens.replace([{ name: "alice", token: "tok-alice-b" }]);
+    await mcpClient(`${stack.base}?agent=alpha`, "tok-alice-b");
+    expect(await aFirst).toEqual({ code: -32024 });
+    await until(() => partition.open.size === 1);
+
+    release();
+    await until(() => stack.app.taskEvents!.counters.publishRefused >= 1);
+    await settle();
+    expect(stack.app.taskEvents!.counters.published).toBe(0);
+    expect(await Promise.race([bFirst, settle(300).then(() => "quiet")])).toBe("quiet");
+  });
+
+  const LIMITS = { maxEvents: 256, maxAgeMs: 15 * 60_000 };
+  const replayDir = () => {
+    const dir = mkdtempSync(join(tmpdir(), "clawconnect-replay-store-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    return dir;
+  };
+  /** Holds the journal's next temp-file sync open: `entered` once it is reached, `resume()` lets it finish. */
+  function pauseTempSync(journal: JournalT) {
+    const io = journal as unknown as { syncFile: (handle: FileHandle) => Promise<void> };
+    const original = io.syncFile;
+    let resume!: () => void;
+    const gate = new Promise<void>((r) => (resume = r));
+    let entered!: () => void;
+    const reached = new Promise<void>((r) => (entered = r));
+    io.syncFile = async (handle) => {
+      io.syncFile = original;
+      entered();
+      await gate;
+      return original(handle);
+    };
+    return { reached, resume };
+  }
+  const fromDisk = (dir: string) => new ReplayJournal(partitionDigest("alice", "alpha"), LIMITS, { dir });
+
+  it("a credential withdrawn while its completion's temp file syncs commits nothing and delivers nothing", async () => {
+    const dir = replayDir();
+    const tokens = tokensFile([
+      { name: "alice", token: "tok-alice-a" },
+      { name: "alice", token: "tok-alice-b" },
+    ]);
+    const stack = await startStack({ tokensFile: tokens.file, taskEvents: { replayStoreDir: dir } });
+    const a = await openStream(stack, "tok-alice-a");
+    const b = await openStream(stack, "tok-alice-b", { binding: "binding-for-b-0123456789" });
+    const aFirst = firstOf(a.sub as never);
+    const bFirst = firstOf(b.sub as never);
+    const partition = onlyPartition(stack);
+    const paused = pauseTempSync(partition.journal);
+
+    const runPromise = stack.fixture.nextRun();
+    const { taskId, ...submission } = await submitted(stack, "tok-alice-a");
+    expect(submission).toMatchObject({ watchdogArmed: 0, persisted: false });
+    stack.fixture.releaseFinal(await runPromise, "done");
+    await paused.reached;
+
+    tokens.replace([{ name: "alice", token: "tok-alice-b" }]);
+    await mcpClient(`${stack.base}?agent=alpha`, "tok-alice-b");
+    expect(await aFirst).toEqual({ code: -32024 });
+
+    paused.resume();
+    await until(() => stack.app.taskEvents!.counters.publishRefused >= 1);
+    await settle();
+    expect(stack.app.taskEvents!.counters).toMatchObject({ published: 0, publishFailed: 0 });
+    expect(await Promise.race([bFirst, settle(300).then(() => "quiet")])).toBe("quiet");
+    // Nothing reached the snapshot: no occurrence for A, and no temp file left behind.
+    const reopened = fromDisk(dir);
+    expect(reopened.head).toBe(0);
+    expect(reopened.select(null, { nullStart: 0 }).events.map((e) => e.taskId)).not.toContain(taskId);
+    expect(readdirSync(dir).filter((f) => f.includes(".tmp-"))).toEqual([]);
+  });
+
+  /** Holds the journal's next post-rename directory sync open, like pauseTempSync. */
+  function pauseDirSync(journal: JournalT) {
+    const io = journal as unknown as { syncDir: (file: string) => Promise<void> };
+    const original = io.syncDir;
+    let resume!: () => void;
+    const gate = new Promise<void>((r) => (resume = r));
+    let entered!: () => void;
+    const reached = new Promise<void>((r) => (entered = r));
+    io.syncDir = async (file) => {
+      io.syncDir = original;
+      entered();
+      await gate;
+      return original(file);
+    };
+    return { reached, resume };
+  }
+  /** Reads a stream one event at a time; `quiet` when nothing arrives within `ms`. */
+  function reader(sub: { [Symbol.asyncIterator](): AsyncIterator<{ data: Record<string, unknown> }> }) {
+    const it = sub[Symbol.asyncIterator]();
+    let pending: Promise<unknown> | undefined;
+    return (ms = 300) => {
+      pending ??= it.next().then(
+        (r) => {
+          pending = undefined;
+          return r.done ? "ended" : r.value.data.taskId;
+        },
+        (err: { code: number }) => {
+          pending = undefined;
+          return { code: err.code };
+        },
+      );
+      return Promise.race([pending, settle(ms).then(() => "quiet")]);
+    };
+  }
+
+  it("a credential withdrawn during the post-rename directory sync reaches no other stream, live, by gap filling, or on resume", async () => {
+    const dir = replayDir();
+    const tokens = tokensFile([
+      { name: "alice", token: "tok-alice-a" },
+      { name: "alice", token: "tok-alice-b" },
+    ]);
+    const stack = await startStack({ tokensFile: tokens.file, taskEvents: { replayStoreDir: dir } });
+    const bBinding = "binding-for-b-0123456789";
+    const a = await openStream(stack, "tok-alice-a");
+    const b = await openStream(stack, "tok-alice-b", { binding: bBinding });
+    const aFirst = firstOf(a.sub as never);
+    const nextOfB = reader(b.sub as never);
+    const partition = onlyPartition(stack);
+    const cursorBefore = partition.journal.cursorOf(partition.journal.head);
+    const paused = pauseDirSync(partition.journal);
+
+    const runA = stack.fixture.nextRun();
+    const { taskId: taskA, ...submission } = await submitted(stack, "tok-alice-a");
+    expect(submission).toMatchObject({ watchdogArmed: 0, persisted: false });
+    stack.fixture.releaseFinal(await runA, "done");
+    await paused.reached;
+    // Renamed: A's occurrence is durable before the withdrawal lands.
+    expect(fromDisk(dir).select(null, { nullStart: 0 }).events.map((e) => e.taskId)).toEqual([taskA]);
+
+    tokens.replace([{ name: "alice", token: "tok-alice-b" }]);
+    await mcpClient(`${stack.base}?agent=alpha`, "tok-alice-b");
+    expect(await aFirst).toEqual({ code: -32024 });
+
+    paused.resume();
+    await until(() => stack.app.taskEvents!.counters.publishRefused >= 1);
+    await settle();
+    expect(stack.app.taskEvents!.counters).toMatchObject({ published: 0, publishFailed: 0 });
+    // The direct emit was refused, so B has nothing yet.
+    expect(await nextOfB()).toBe("quiet");
+
+    // B's own next completion fills the hole before it: B gets exactly B's, never A's.
+    const runB = stack.fixture.nextRun();
+    const { taskId: taskB } = await submitted(stack, "tok-alice-b", { binding: bBinding });
+    stack.fixture.releaseFinal(await runB, "done");
+    expect(await nextOfB(5_000)).toBe(taskB);
+    expect(await nextOfB()).toBe("quiet");
+    expect(stack.app.taskEvents!.counters).toMatchObject({ published: 1, streamsEndedOnGap: 0 });
+
+    // A reconnecting B in this process, resuming from before A's occurrence, is served only B's.
+    const again = await openStream(stack, "tok-alice-b", { binding: "binding-for-b-again-0123", cursor: cursorBefore });
+    const nextOfAgain = reader(again.sub as never);
+    expect(await nextOfAgain(5_000)).toBe(taskB);
+    expect(await nextOfAgain()).toBe("quiet");
+    expect(partition.journal.select(cursorBefore, { nullStart: 0 })).toMatchObject({
+      truncated: false,
+      events: [expect.objectContaining({ taskId: taskB })],
+    });
+    // Suppression is per-process: the store on disk still holds A's occurrence.
+    expect(fromDisk(dir).select(cursorBefore, { nullStart: 0 }).events.map((e) => e.taskId)).toEqual([taskA, taskB]);
+
+    // Withdrawing ALL of alice's credentials retires both the partition and its
+    // journal. Restoring B in the SAME process reloads the disk snapshot, and
+    // suppression must still hold so B receives only B's occurrence, never A's.
+    tokens.replace([{ name: "bob", token: "tok-bob-only" }]);
+    await mcpClient(`${stack.base}?agent=alpha`, "tok-bob-only");
+    await until(() => stack.app.taskEvents!.partitionCount === 0);
+    await until(() => (stack.app.taskEvents as unknown as { journals: Map<string, unknown> }).journals.size === 0);
+
+    tokens.replace([{ name: "alice", token: "tok-alice-b" }]);
+    const restored = await openStream(stack, "tok-alice-b", {
+      binding: "binding-for-b-restored-0123",
+      cursor: cursorBefore,
+    });
+    const nextOfRestored = reader(restored.sub as never);
+    expect(await nextOfRestored(5_000)).toBe(taskB);
+    expect(await nextOfRestored()).toBe("quiet");
+
+    // An intervening blocked reload (0400 dir hiding the intact snapshot)
+    // must NOT discard saved suppression once access is restored and reallocated.
+    await restored.sub.cancel();
+    tokens.replace([{ name: "bob", token: "tok-bob-only" }]);
+    await mcpClient(`${stack.base}?agent=alpha`, "tok-bob-only");
+    await until(() => stack.app.taskEvents!.partitionCount === 0);
+    await until(() => (stack.app.taskEvents as unknown as { journals: Map<string, unknown> }).journals.size === 0);
+
+    chmodSync(dir, 0o400);
+    cleanups.push(() => chmodSync(dir, 0o700));
+    tokens.replace([{ name: "alice", token: "tok-alice-b" }]);
+    expect(await subscribeCode(`${stack.base}?agent=alpha`, "tok-alice-b")).toBe(-32025);
+
+    tokens.replace([{ name: "bob", token: "tok-bob-only" }]);
+    await mcpClient(`${stack.base}?agent=alpha`, "tok-bob-only");
+    await until(() => stack.app.taskEvents!.partitionCount === 0);
+    await until(() => (stack.app.taskEvents as unknown as { journals: Map<string, unknown> }).journals.size === 0);
+
+    chmodSync(dir, 0o700);
+    tokens.replace([{ name: "alice", token: "tok-alice-b" }]);
+    const afterBlocked = await openStream(stack, "tok-alice-b", {
+      binding: "binding-for-b-after-blocked-0123",
+      cursor: cursorBefore,
+    });
+    const nextAfterBlocked = reader(afterBlocked.sub as never);
+    expect(await nextAfterBlocked(5_000)).toBe(taskB);
+    expect(await nextAfterBlocked()).toBe("quiet");
+  });
+
+  it("a fresh replay directory that refuses the first epoch write is unwritable, not blocked, and recovers once writable", async () => {
+    const dir = replayDir();
+    chmodSync(dir, 0o500);
+    cleanups.push(() => chmodSync(dir, 0o700));
+    const stack = await startStack({
+      taskEvents: { grants: [{ principal: "alice", agent: "alpha" }], replayStoreDir: dir },
+    });
+    const host = new FakeHost();
+    const r = receiverFor(stack, host, newDb());
+    r.store.registerContinuation({ key: "sub-1", agent: "alpha", threadId: "thread-A", binding: BINDING });
+    host.idle.set("thread-A", true);
+
+    await expect(r.receiver.start()).rejects.toMatchObject({ code: -32025 });
+    expect(r.receiver.active).toBe(false);
+    const { journal } = onlyPartition(stack);
+    expect(journal).toMatchObject({ blocked: false, unwritable: true });
+    expect(stack.app.pool.storeHealth().filter((d) => d.kind === "event-replay")).toEqual([
+      expect.objectContaining({ message: expect.stringContaining("could not persist a new replay epoch") }),
+    ]);
+    expect(await subscribeCode(`${stack.base}?agent=alpha`, TOKENS.alice)).toBe(-32025);
+
+    chmodSync(dir, 0o700);
+    // The same receiver now subscribes, and the probe persisted the epoch it serves.
+    await r.receiver.connect();
+    expect(r.receiver.active).toBe(true);
+    expect(journal.writable).toBe(true);
+    expect(fromDisk(dir).epoch).toBe(journal.epoch);
+    const first = await completeTask(stack, [r]);
+    await until(() => r.store.inbox("sub-1").length === 1);
+    expect(r.store.inbox("sub-1")[0]).toMatchObject({ task_id: first });
+
+    // So does a fresh receiver.
+    const fresh = await openStream(stack, TOKENS.alice, { binding: "fresh-binding-0123456789" });
+    const nextOfFresh = reader(fresh.sub as never);
+    const run2 = stack.fixture.nextRun();
+    const second = await runTask(stack.base, TOKENS.alice);
+    stack.fixture.releaseFinal(await run2, "two");
+    expect(await nextOfFresh(5_000)).toBe(second);
+    expect(stack.app.taskEvents!.counters).toMatchObject({ published: 2, publishFailed: 0 });
+  });
+
+  it("a revocation waits for a released partition's in-flight write, and its replacement epoch stands", async () => {
+    const dir = replayDir();
+    const tokens = tokensFile({ alice: "tok-alice", bob: "tok-bob" });
+    const stack = await startStack({ tokensFile: tokens.file, taskEvents: { replayStoreDir: dir } });
+    const a = await openStream(stack, "tok-alice");
+    const aFirst = firstOf(a.sub as never);
+    const { journal } = onlyPartition(stack);
+    const oldEpoch = journal.epoch;
+    const oldCursor = journal.cursorOf(journal.head);
+    const paused = pauseTempSync(journal);
+
+    const runPromise = stack.fixture.nextRun();
+    expect(await submitted(stack, "tok-alice")).toMatchObject({ watchdogArmed: 0, persisted: false });
+    stack.fixture.releaseFinal(await runPromise, "done");
+    await paused.reached;
+
+    // Every credential of alice withdrawn: revalidation ends the stream and releases the partition.
+    tokens.replace({ bob: "tok-bob" });
+    await mcpClient(`${stack.base}?agent=alpha`, "tok-bob");
+    expect(await aFirst).toEqual({ code: -32024 });
+    await until(() => stack.app.taskEvents!.partitionCount === 0);
+
+    let revoked = false;
+    const revoking = stack.app.taskEvents!.revoke("alice", "alpha").then(() => {
+      revoked = true;
+    });
+    await settle(200);
+    // The replacement epoch queues behind the released incarnation's write.
+    expect(revoked).toBe(false);
+
+    paused.resume();
+    await revoking;
+    await settle();
+    const reopened = fromDisk(dir);
+    expect(reopened.epoch).not.toBe(oldEpoch);
+    expect(reopened.head).toBe(0);
+    const selection = reopened.select(oldCursor, { nullStart: reopened.head });
+    expect(selection.truncated).toBe(true);
+    expect(selection.events).toEqual([]);
+    expect(stack.app.taskEvents!.counters.published).toBe(0);
+  });
+
+  it("a durable write failure ends the receiver's stream at once; it stays refused until the store recovers, then reconciles", async () => {
+    const dir = replayDir();
+    const stack = await startStack({
+      taskEvents: { grants: [{ principal: "alice", agent: "alpha" }], replayStoreDir: dir },
+    });
+    const host = new FakeHost();
+    const r = await armedReceiver(stack, host);
+    expect(r.receiver.active).toBe(true);
+    chmodSync(dir, 0o500);
+    cleanups.push(() => chmodSync(dir, 0o700));
+
+    const run1 = stack.fixture.nextRun();
+    const watchdogBefore = recoveryCounts(stack).watchdogArmed;
+    const taskId = await r.receiver.submitTask({ task: "first" });
+    expect(recoveryCounts(stack).watchdogArmed).toBe(watchdogBefore);
+    expect(persisted(stack, taskId)).toBe(false);
+    stack.fixture.releaseFinal(await run1, "one");
+    await until(() => stack.app.taskEvents!.counters.publishFailed === 1);
+    // The failure is visible on the stream itself, not only to the next submission.
+    await until(() => !r.receiver.active);
+    expect(stack.app.taskEvents!.counters.streamsEndedUnwritable).toBe(1);
+    expect(openCount(stack)).toBe(0);
+    await expect(r.receiver.submitTask({ task: "second" })).rejects.toThrow(/not active/);
+
+    // A raw caller with every live-only qualification but the store keeps ordinary recovery.
+    const run2 = stack.fixture.nextRun();
+    const raw = await submitted(stack, TOKENS.alice);
+    expect(raw.watchdogArmed).toBeGreaterThanOrEqual(1);
+    expect(raw.persisted).toBe(true);
+    stack.fixture.releaseFinal(await run2, "two");
+
+    // Still unwritable: a reconnect is refused before `active`.
+    await expect(r.receiver.connect()).rejects.toMatchObject({ code: -32025 });
+    expect(r.receiver.active).toBe(false);
+    expect(openCount(stack)).toBe(0);
+
+    chmodSync(dir, 0o700);
+    await r.receiver.connect();
+    expect(r.receiver.active).toBe(true);
+    expect(onlyPartition(stack).journal.writable).toBe(true);
+    // The task whose publication failed is settled from one snapshot read.
+    await until(() => r.store.dispatches("thread-A")[0]?.state === "completed");
+    expect(phases(r.trace, "snapshot_read").map((t) => t.data?.taskId)).toEqual([taskId]);
+    expect(host.turnStarts).toHaveLength(1);
+    expect(stack.app.taskEvents!.counters.published).toBe(0);
+  });
+
+  it("a failed durable commit makes later submissions ordinary until the store takes writes again", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "clawconnect-replay-store-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const stack = await startStack({
+      taskEvents: { grants: [{ principal: "alice", agent: "alpha" }], replayStoreDir: dir },
+    });
+    await openStream(stack);
+    chmodSync(dir, 0o500);
+    cleanups.push(() => chmodSync(dir, 0o700));
+
+    const run1 = stack.fixture.nextRun();
+    expect(await submitted(stack, TOKENS.alice)).toMatchObject({ watchdogArmed: 0, persisted: false });
+    stack.fixture.releaseFinal(await run1, "one");
+    await until(() => stack.app.taskEvents!.counters.publishFailed === 1);
+
+    // The journal is known-unwritable: the next submission keeps every recovery path.
+    const run2 = stack.fixture.nextRun();
+    const second = await submitted(stack, TOKENS.alice);
+    expect(second.watchdogArmed).toBeGreaterThanOrEqual(1);
+    expect(second.persisted).toBe(true);
+    stack.fixture.releaseFinal(await run2, "two");
+
+    // Once the store is writable, a probe clears it and live-only resumes.
+    chmodSync(dir, 0o700);
+    const journal = onlyPartition(stack).journal;
+    const run3 = stack.fixture.nextRun();
+    expect((await submitted(stack, TOKENS.alice)).watchdogArmed).toBeGreaterThanOrEqual(1);
+    stack.fixture.releaseFinal(await run3, "three");
+    await until(() => !journal.unwritable);
+    // The failure ended the stream that vouched; a new confirmed stream vouches again.
+    expect(openCount(stack)).toBe(0);
+    await openStream(stack);
+    const run4 = stack.fixture.nextRun();
+    expect(await submitted(stack, TOKENS.alice)).toMatchObject({ watchdogArmed: 0, persisted: false });
+    stack.fixture.releaseFinal(await run4, "four");
+    await until(() => stack.app.taskEvents!.counters.published === 1);
+  });
+
+  it("a multi-agent URL is refused under a canary that leaves one of its agents, and submits ordinarily", async () => {
+    const stack = await startStack({ taskEvents: { agents: ["alpha"] } });
+    expect(await subscribeCode(`${stack.base}?agents=alpha,beta`, TOKENS.alice)).toBe(-32602);
+    expect(await subscribeCode(`${stack.base}?agent=alpha`, TOKENS.alice)).toBe("subscribed");
+    // A confirmed stream on the single-agent URL, same credential and binding.
+    await openStream(stack);
+    const runPromise = stack.fixture.nextRun();
+    const result = await submitted(stack, TOKENS.alice, { query: "?agents=alpha,beta" });
+    expect(result.watchdogArmed).toBeGreaterThanOrEqual(1);
+    expect(result.persisted).toBe(true);
+    stack.fixture.releaseFinal(await runPromise, "done");
+    await settle();
+    expect(stack.app.taskEvents!.counters.published).toBe(0);
+  });
+
+  it("start() followed by connect() keeps exactly one stream open, and close() leaves none", async () => {
+    const stack = await startStack();
+    const host = new FakeHost();
+    const { receiver } = await armedReceiver(stack, host);
+    expect(openCount(stack)).toBe(1);
+    await receiver.connect();
+    await Promise.all([receiver.connect(), receiver.connect()]);
+    await settle();
+    expect(openCount(stack)).toBe(1);
+    await receiver.close();
+    await until(() => openCount(stack) === 0);
+  });
+
+  it("one credential may hold all 8 streams of its partition; a 9th is refused", async () => {
+    const stack = await startStack({ taskEvents: "default" });
+    for (let i = 0; i < 8; i += 1) await openStream(stack, TOKENS.alice, { binding: `workflow-binding-${i}-0000000` });
+    expect(openCount(stack)).toBe(8);
+    await expect(openStream(stack, TOKENS.alice, { binding: "workflow-binding-9-0000000" })).rejects.toMatchObject({
+      code: -32025,
+    });
+    expect(openCount(stack)).toBe(8);
+  });
+
+  it("the 8-stream cap is per partition, across every credential of its principal", async () => {
+    const tokens = tokensFile([
+      { name: "alice", token: "tok-alice-a" },
+      { name: "alice", token: "tok-alice-b" },
+      { name: "bob", token: TOKENS.bob },
+    ]);
+    const stack = await startStack({ tokensFile: tokens.file, taskEvents: "default" });
+    for (let i = 0; i < 4; i += 1) await openStream(stack, "tok-alice-a", { binding: `workflow-a-${i}-000000000` });
+    for (let i = 0; i < 4; i += 1) await openStream(stack, "tok-alice-b", { binding: `workflow-b-${i}-000000000` });
+    expect(openCount(stack)).toBe(8);
+    await expect(openStream(stack, "tok-alice-b", { binding: "workflow-b-9-000000000" })).rejects.toMatchObject({
+      code: -32025,
+    });
+    // Another principal's partition is untouched by alice's.
+    await openStream(stack, TOKENS.bob);
+  });
+});
+
+describe("receiver — one-shot reconciliation and submission", () => {
+  const coreReads = (stack: Stack) => stack.proxy.calls.filter((c) => c.tool === "get_task");
+  const traced = (trace: Trace, phase: string) => phases(trace, phase).length;
+  /** A fetch that never answers a get_task (until the request is aborted) and passes everything else through. */
+  const hangingGetTask: typeof fetch = (input, init) => {
+    if (typeof init?.body === "string" && init.body.includes('"get_task"')) {
+      return new Promise((_, reject) => init.signal?.addEventListener("abort", () => reject(init.signal!.reason)));
+    }
+    return fetch(input, init);
+  };
+
+  it("the initial activation with nothing outstanding reads nothing, and neither does an ordinary completion", async () => {
+    const stack = await startStack();
+    const host = new FakeHost();
+    const { receiver, store, trace } = await armedReceiver(stack, host);
+    await receiver.settled();
+    expect(traced(trace, "stream_activated")).toBe(1);
+    await completeTask(stack, [{ store, receiver }]);
+    await until(() => store.dispatches("thread-A")[0]?.state === "completed");
+    await receiver.settled();
+    expect(coreReads(stack)).toHaveLength(0);
+    expect(traced(trace, "snapshot_read")).toBe(0);
+    expect(store.reconciliations("sub-1")).toEqual([]);
+  });
+
+  it("a reconnect while the task still runs reads it exactly once, records it unresolved, and the pushed completion still wakes it", async () => {
+    const stack = await startStack();
+    const host = new FakeHost();
+    const { receiver, store, trace } = await armedReceiver(stack, host);
+    const taskId = await completeTask(stack, [{ store, receiver }], TOKENS.alice, {}, async () => {
+      await receiver.disconnect();
+      await receiver.connect();
+      await until(() => traced(trace, "snapshot_unresolved") === 1);
+    });
+    expect(store.reconciliations("sub-1")).toEqual([
+      { subscriptionKey: "sub-1", taskId, outcome: "unresolved", detail: "running" },
+    ]);
+    await until(() => store.dispatches("thread-A")[0]?.state === "completed");
+    expect(store.dispatches("thread-A")[0]!.source).toBe("event");
+
+    // Another reconnect finds nothing outstanding: no second read, ever.
+    await receiver.disconnect();
+    await receiver.connect();
+    await receiver.settled();
+    expect(coreReads(stack)).toEqual([expect.objectContaining({ tool: "get_task", detail: "core", taskId })]);
+    expect(host.turnStarts).toHaveLength(1);
+    expect(findViolations(captures(stack, host, 1, 1))).toEqual([]);
+    expect(findViolations(captures(stack, host, 1, 0)).map((v) => v.detail)).toEqual(["tools/call get_task"]);
+  });
+
+  it("a completion whose occurrence was evicted is settled from one snapshot read, without touching the cursor", async () => {
+    const stack = await startStack({
+      taskEvents: { grants: [{ principal: "alice", agent: "alpha" }], replay: { maxEvents: 1 } },
+    });
+    const host = new FakeHost();
+    const { receiver, store, trace } = await armedReceiver(stack, host);
+    const mine = await completeTask(stack, [{ store, receiver }], TOKENS.alice, {}, () => receiver.disconnect());
+    await until(() => stack.app.taskEvents!.counters.published === 1);
+    // Another workflow's completion pushes ours out of the bounded journal.
+    await openStream(stack, TOKENS.alice, { binding: "other-workflow-binding" });
+    const run = stack.fixture.nextRun();
+    await runTask(stack.base, TOKENS.alice, "alpha", {}, MODERN, { binding: "other-workflow-binding" });
+    stack.fixture.releaseFinal(await run, "theirs");
+    await until(() => stack.app.taskEvents!.counters.published === 2);
+
+    const cursorBefore = store.subscription("sub-1")!.cursor;
+    await receiver.connect();
+    await until(() => store.dispatches("thread-A")[0]?.state === "completed");
+    await receiver.settled();
+    expect(traced(trace, "replay_gap")).toBe(1);
+    expect(store.dispatches("thread-A")).toEqual([
+      expect.objectContaining({ taskId: mine, source: "snapshot", state: "completed" }),
+    ]);
+    expect(store.reconciliations("sub-1")).toEqual([
+      { subscriptionKey: "sub-1", taskId: mine, outcome: "completed", detail: null },
+    ]);
+    expect(coreReads(stack)).toHaveLength(1);
+    expect(host.turnStarts).toHaveLength(1);
+    // The snapshot is not a stream position: only the other workflow's replayed occurrence moved the cursor.
+    expect(store.inbox("sub-1").map((r) => r.task_id)).not.toContain(mine);
+    expect(store.subscription("sub-1")!.cursor).not.toBe(cursorBefore);
+  });
+
+  it("a producer restart without durable replay leaves the task unresolved (not found) after one read, and wakes nothing", async () => {
+    const before = await startStack();
+    const host = new FakeHost();
+    const dbPath = newDb();
+    const first = await armedReceiver(before, host, dbPath);
+    const taskId = await completeTask(before, [first], TOKENS.alice, {}, () => first.receiver.disconnect());
+    await until(() => before.app.taskEvents!.counters.published === 1);
+    before.app.pool.closeAll();
+
+    const after = await startStack();
+    const second = receiverFor(after, host, dbPath, { id: "r1" });
+    await second.receiver.start();
+    await until(() => traced(second.trace, "snapshot_unresolved") === 1);
+    expect(traced(second.trace, "replay_gap")).toBe(1);
+    expect(second.store.reconciliations("sub-1")).toEqual([
+      { subscriptionKey: "sub-1", taskId, outcome: "unresolved", detail: "not_found" },
+    ]);
+    expect(second.store.dispatches()).toEqual([]);
+    expect(host.turnStarts).toHaveLength(0);
+    expect(coreReads(after)).toHaveLength(1);
+  });
+
+  it("a receiver restarted with a task outstanding reads it exactly once", async () => {
+    const stack = await startStack();
+    const host = new FakeHost();
+    const dbPath = newDb();
+    const first = await armedReceiver(stack, host, dbPath);
+    const runPromise = stack.fixture.nextRun();
+    const taskId = await runTask(stack.base, TOKENS.alice);
+    first.store.bindTask("sub-1", taskId);
+    await first.receiver.close();
+    host.receivers.delete(first.receiver);
+
+    const second = receiverFor(stack, host, dbPath, { id: "r1" });
+    await second.receiver.start();
+    await until(() => traced(second.trace, "snapshot_unresolved") === 1);
+    stack.fixture.releaseFinal(await runPromise, "done");
+    await until(() => second.store.dispatches("thread-A")[0]?.state === "completed");
+    expect(coreReads(stack)).toHaveLength(1);
+    expect(second.store.reconciliations("sub-1")[0]).toMatchObject({ outcome: "unresolved", detail: "running" });
+    expect(host.turnStarts).toHaveLength(1);
+  });
+
+  it("a snapshot read that never answers is unresolved at its bound, never retried", async () => {
+    const stack = await startStack();
+    const host = new FakeHost();
+    const r = receiverFor(stack, host, newDb(), { fetch: hangingGetTask, snapshotTimeoutMs: 50 });
+    r.store.registerContinuation({ key: "sub-1", agent: "alpha", threadId: "thread-A", binding: BINDING });
+    host.idle.set("thread-A", true);
+    await r.receiver.start();
+    const runPromise = stack.fixture.nextRun();
+    const taskId = await runTask(stack.base, TOKENS.alice);
+    r.store.bindTask("sub-1", taskId);
+    await r.receiver.disconnect();
+    await r.receiver.connect();
+    await until(() => traced(r.trace, "snapshot_unresolved") === 1);
+    expect(r.store.reconciliations("sub-1")[0]).toMatchObject({ outcome: "unresolved", detail: "read_timeout" });
+    stack.fixture.releaseFinal(await runPromise, "done");
+    await until(() => r.store.dispatches("thread-A")[0]?.state === "completed");
+    expect(traced(r.trace, "snapshot_read")).toBe(1);
+  });
+
+  it("submitTask needs a confirmed stream, submits live-only with the workflow binding, and never submits twice", async () => {
+    const stack = await startStack();
+    const host = new FakeHost();
+    const r = receiverFor(stack, host, newDb());
+    r.store.registerContinuation({ key: "sub-1", agent: "alpha", threadId: "thread-A" });
+    host.idle.set("thread-A", true);
+    await expect(r.receiver.submitTask({ task: "do it" })).rejects.toThrow(/not active/);
+    expect(r.store.subscription("sub-1")!.submission).toBeNull();
+
+    await r.receiver.start();
+    expect(r.receiver.active).toBe(true);
+    const runPromise = stack.fixture.nextRun();
+    const taskId = await r.receiver.submitTask({ task: "do it" });
+    expect(r.store.subscription("sub-1")).toMatchObject({ task_id: taskId, submission: "bound" });
+    expect(recoveryCounts(stack).watchdogArmed).toBe(0);
+    stack.fixture.releaseFinal(await runPromise, "done");
+    await until(() => r.store.dispatches("thread-A")[0]?.state === "completed");
+    await expect(r.receiver.submitTask({ task: "again" })).rejects.toThrow(/already submitted/);
+    expect(stack.fixture.rpcs.filter((x) => x.method === "chat.send")).toHaveLength(1);
+  });
+
+  it("a lost submission ack is unresolved and is never resubmitted, live or after a restart", async () => {
+    const stack = await startStack();
+    const host = new FakeHost();
+    const dbPath = newDb();
+    const dropRunTaskAnswer: typeof fetch = async (input, init) => {
+      const response = await fetch(input, init);
+      if (typeof init?.body === "string" && init.body.includes('"run_task"')) throw new TypeError("connection reset");
+      return response;
+    };
+    const r = receiverFor(stack, host, dbPath, { fetch: dropRunTaskAnswer });
+    r.store.registerContinuation({ key: "sub-1", agent: "alpha", threadId: "thread-A" });
+    await r.receiver.start();
+    await expect(r.receiver.submitTask({ task: "do it" })).rejects.toThrow();
+    expect(r.store.subscription("sub-1")).toMatchObject({ submission: "unresolved", task_id: null });
+    await expect(r.receiver.submitTask({ task: "do it" })).rejects.toThrow(/already submitted/);
+
+    // A crash between the durable mark and the answer: the restart records the lost ack.
+    const other = new ContinuationStore(newDb());
+    cleanups.push(() => other.close());
+    other.registerContinuation({ key: "sub-2", agent: "alpha", threadId: "thread-B" });
+    other.beginSubmission("sub-2", "r9");
+    expect(other.failSubmission("sub-2", "submission_ack_lost", "someone-else")).toBe(false);
+    expect(other.failSubmission("sub-2", "submission_ack_lost", "r9")).toBe(true);
+    expect(other.subscription("sub-2")).toMatchObject({ submission: "unresolved", submission_reason: "submission_ack_lost" });
+    expect(() => other.beginSubmission("sub-2", "r9")).toThrow(/already submitted/);
+    // The one request that did go out reached the agent; nothing was sent again.
+    await until(() => stack.fixture.rpcs.some((x) => x.method === "chat.send"));
+    await settle();
+    expect(stack.fixture.rpcs.filter((x) => x.method === "chat.send")).toHaveLength(1);
+  });
+
+  it("a snapshot and a replayed occurrence for one task converge on one dispatch, in either order, without rewinding the cursor", () => {
+    const occurrence = { eventId: "task.completed/t1", taskId: "t1", cursor: "e.5", timestamp: new Date().toISOString() };
+    for (const snapshotFirst of [true, false]) {
+      const store = new ContinuationStore(newDb());
+      cleanups.push(() => store.close());
+      store.registerContinuation({ key: "sub-1", agent: "alpha", threadId: "thread-A" });
+      store.bindTask("sub-1", "t1");
+      store.adoptInitialCursor("sub-1", "e.3");
+      expect(store.beginReconciliation("sub-1", "t1", "r1")).toBe(true);
+      const snapshot = () => store.settleFromSnapshot("sub-1", "t1");
+      const replay = () => {
+        store.commitOccurrence("sub-1", "r1", occurrence);
+        store.matchPending("sub-1");
+      };
+      if (snapshotFirst) {
+        expect(snapshot()).toBe(true);
+        expect(store.subscription("sub-1")!.cursor).toBe("e.3");
+        replay();
+      } else {
+        replay();
+        expect(snapshot()).toBe(false);
+      }
+      expect(store.dispatches()).toHaveLength(1);
+      expect(store.dispatches()[0]!.source).toBe(snapshotFirst ? "snapshot" : "event");
+      expect(store.subscription("sub-1")!.cursor).toBe("e.5");
+      expect(store.beginReconciliation("sub-1", "t1", "r1")).toBe(false);
+    }
+  });
+
+  it.each([
+    ["a completed live-final snapshot", {}, { outcome: "completed" }],
+    ["not found", { isError: true, structuredContent: { taskId: "t1", status: "error", error: "Task not found." } }, { outcome: "unresolved", reason: "not_found" }],
+    ["a running task", { sc: { status: "running", isTerminal: false } }, { outcome: "unresolved", reason: "running" }],
+    ["a failed task", { sc: { status: "error", isError: true } }, { outcome: "unresolved", reason: "task_error" }],
+    ["another agent's task", { sc: { agent: "beta" } }, { outcome: "unresolved", reason: "wrong_agent" }],
+    ["another task", { sc: { taskId: "t2" } }, { outcome: "unresolved", reason: "wrong_task" }],
+    ["a completion recovered from a transcript", { sc: { terminalReason: "transcript-recovery" } }, { outcome: "unresolved", reason: "not_live_final" }],
+    ["a malformed answer", { structuredContent: "nope" }, { outcome: "unresolved", reason: "malformed" }],
+    ["an error answer", { isError: true, structuredContent: { error: "denied" } }, { outcome: "unresolved", reason: "error_result" }],
+  ] as const)("snapshotVerdict: %s", (_label, shape, verdict) => {
+    const base = {
+      taskId: "t1",
+      agent: "alpha",
+      status: "completed",
+      isTerminal: true,
+      isError: false,
+      terminalReason: "live-final",
+    };
+    const input =
+      "sc" in shape
+        ? { isError: false, structuredContent: { ...base, ...shape.sc } }
+        : "structuredContent" in shape
+          ? shape
+          : { isError: false, structuredContent: base };
+    expect(snapshotVerdict(input as never, { taskId: "t1", agent: "alpha" })).toEqual(verdict);
   });
 });
