@@ -8,9 +8,9 @@ import { describe, expect, it } from "vite-plus/test";
  * been built alongside — an integration is supposed to read as "bring your own
  * runtime", and a stray internal name quietly turns that into "bring ours".
  *
- * Grep is the whole mechanism on purpose: this repo has no CI or lint harness,
- * so a check nobody runs is a check that doesn't exist, and a test file is the
- * one thing here that always runs.
+ * Grep is the whole mechanism on purpose: a test file runs everywhere the
+ * suite does — locally and in `.github/workflows/ci.yml` — so the check
+ * cannot be skipped by forgetting a separate step.
  *
  * See docs/architecture/runtime-boundary.md for what the boundary actually is.
  */
@@ -74,6 +74,15 @@ const SHIPPED_SOURCE = walk(
   (p) => /\.(ts|js)$/.test(p) && !p.includes(".test."),
 ).concat(walk(join(REPO_ROOT, "apps"), (p) => /\.(ts|js|html)$/.test(p) && !p.includes(".test.")));
 
+/**
+ * The example receiver package and the CI workflow, every file: they are
+ * consumed by readers as-is, tests included, and CI is where a stray host
+ * name or runner path would be most tempting.
+ */
+const EXAMPLE_AND_CI = walk(join(REPO_ROOT, "examples", "task-events-receiver"), () => true).concat(
+  [join(REPO_ROOT, ".github", "workflows", "ci.yml")].filter((p) => existsSync(p)),
+);
+
 describe("public surface stays host-neutral", () => {
   it("finds the files it is supposed to be checking", () => {
     // A walk that silently matched nothing would make every assertion below
@@ -83,6 +92,13 @@ describe("public surface stays host-neutral", () => {
       join("docs", "architecture", "runtime-boundary.md"),
     );
     expect(SHIPPED_SOURCE.length).toBeGreaterThan(20);
+    expect(EXAMPLE_AND_CI.map((p) => relative(REPO_ROOT, p))).toEqual(
+      expect.arrayContaining([
+        join("examples", "task-events-receiver", "receiver.ts"),
+        join("examples", "task-events-receiver", "codex-host.test.ts"),
+        join(".github", "workflows", "ci.yml"),
+      ]),
+    );
   });
 
   it("can fail — negative control on both patterns", () => {
@@ -102,6 +118,11 @@ describe("public surface stays host-neutral", () => {
 
   it("names no private host, company, or agent in shipped source", () => {
     expect(offenders(SHIPPED_SOURCE, BANNED_NAMES)).toEqual([]);
+  });
+
+  it("names no private host, path, or id in the example receiver or CI", () => {
+    expect(offenders(EXAMPLE_AND_CI, BANNED_NAMES)).toEqual([]);
+    expect(offenders(EXAMPLE_AND_CI, BANNED_REFERENCES)).toEqual([]);
   });
 
   it("references no internal path or thread id in any document", () => {

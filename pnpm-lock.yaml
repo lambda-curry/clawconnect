@@ -78,6 +78,9 @@ importers:
         specifier: ^4.3.6
         version: 4.3.6
     devDependencies:
+      '@clawconnect/task-events-receiver':
+        specifier: workspace:*
+        version: link:../../examples/task-events-receiver
       '@modelcontextprotocol/client':
         specifier: 'catalog:'
         version: 2.6.0
@@ -96,6 +99,22 @@ importers:
       ws:
         specifier: ^8.20.0
         version: 8.23.1
+
+  examples/task-events-receiver:
+    dependencies:
+      '@modelcontextprotocol/client':
+        specifier: 'catalog:'
+        version: 2.6.0
+    devDependencies:
+      '@types/node':
+        specifier: 'catalog:'
+        version: 22.19.17
+      typescript:
+        specifier: 'catalog:'
+        version: 5.9.3
+      vite-plus:
+        specifier: 'catalog:'
+        version: 1.8.0(@opentelemetry/api@1.9.1)(@types/node@22.19.17)(@typescript/native-preview@7.0.0-dev.20260601.1)(@vitest/ui@5.1.1(vitest@5.1.1))(esbuild@0.27.7)(tsx@4.21.0)(typescript@5.9.3)
 
   packages/cli:
     dependencies:

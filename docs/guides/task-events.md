@@ -1,17 +1,18 @@
-# Task completion events (pilot)
+# Task completion events
 
-**Audience:** you embed the ChatGPT HTTP app (`createApp`) and want an idle
-agent woken when a task it delegated finishes, without anything polling
-`check_task`.
+**Audience:** you run the ChatGPT HTTP app (`apps/chatgpt`) or embed its
+`createApp`, and want an idle agent woken when a task it delegated finishes,
+without anything polling `check_task`.
 
-**Status:** opt-in pilot of the MCP Events extension (SEP-3415). Nothing
-changes unless you pass `taskEvents`; the tool surface is identical either
-way, and `test/surface-parity.test.ts` holds that.
+**Status:** on by default, using the MCP Events extension (SEP-3415). The tool
+surface is identical with events on or off; `test/surface-parity.test.ts`
+holds that. A caller that never subscribes sees no difference at all: an
+ordinary `run_task` allocates no event state and keeps every recovery path.
 
 ## What it is
 
-One event type, `task.completed`, pushed once per task that a granted caller
-submitted and that finished with a live final answer. The payload is
+One event type, `task.completed`, pushed once per live-only task (below) that
+finished with a live final answer. The payload is
 `{ taskId, agent, status: "completed" }` — no prompt, summary, session key,
 identity, or upstream text. A subscriber learns *that* its task finished and
 fetches anything more through the ordinary, authorized tools.
@@ -19,37 +20,164 @@ fetches anything more through the ordinary, authorized tools.
 Push only: the descriptor offers neither poll nor webhook delivery, and the
 server never reads task state on a timer to produce an event.
 
-## Enabling it
+## Configuration
+
+The shipped server reads three variables at startup and logs only the
+aggregate (`task events enabled (agents=all, replay=memory)`), never a
+principal, token, or binding:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `CLAWCONNECT_TASK_EVENTS` | on | `false` or `0` turns events off entirely — the rollback switch. `true`/`1`/unset/empty is on. Any other value stops the server at startup. |
+| `CLAWCONNECT_TASK_EVENTS_AGENTS` | every registered agent | Canary: a comma-separated list of registered agent ids that serve events. An empty entry or an unknown id stops the server at startup rather than serving a canary nobody intended. Ignored when events are off. |
+| `CLAWCONNECT_TASK_EVENTS_DIR` | in memory | Durable replay directory (see [Durability](#durability)). Ignored when events are off. |
+
+Retention of finished jobs decides how long the one-shot reconciliation read
+(below) can still find a task: `CLAWCONNECT_FINISHED_JOB_MAX_COUNT` (default
+`100` per agent) and `CLAWCONNECT_FINISHED_JOB_MAX_AGE_MS` (default
+`86400000`, 24 hours).
+
+An embedder passes the same thing to `createApp`:
 
 ```ts
 import { createApp } from "./apps/chatgpt/src/app.ts"; // the `chatgpt` workspace package
 
 const app = createApp(registry, {
+  // Omit for the default (on, every agent, in-memory replay); `false` turns it off.
   taskEvents: {
-    // Each grant is one (personal-token principal, agent) partition.
-    grants: [{ principal: "alice", agent: "builder" }],
-    // Durable replay: one snapshot file per grant. Omit for in-memory.
-    replayStoreDir: "/var/lib/clawconnect/task-events",
-    // Optional bounds (defaults shown).
-    replay: { maxEvents: 256, maxAgeMs: 15 * 60_000 },
+    agents: ["builder"], // optional canary
+    replayStoreDir: "/var/lib/clawconnect/task-events", // optional durable replay
+    replay: { maxEvents: 256, maxAgeMs: 15 * 60_000 }, // defaults shown
+    maxSubscriptionsPerPartition: 8, // default shown
   },
 });
 ```
 
-- **Grants are the authorization boundary.** A request reaches a partition
-  only when its principal, the agent it names, and the exact credential that
-  opened the stream all match a grant. Rotating a token out ends the streams
-  it opened. A revoked grant ends its subscriptions and starts a new epoch.
-- **Live-only submission is narrower still.** `run_task` skips transcript
-  recovery only when the request resolves to exactly one granted agent *and*
-  the client declared the Events extension on that request. Anything less is
-  an ordinary submission with every recovery path intact.
+`grants: [{ principal, agent }]` is still accepted, as an optional
+restrictive allowlist: it narrows eligibility, never widens it.
+
+## Who may subscribe
+
+Eligibility is derived from the registry and the token configuration; there
+is nothing per-user to configure.
+
+- **One partition per (personal-token principal, agent).** A caller
+  authenticated with a personal token (`MCP_USER_TOKENS` or the token file)
+  may subscribe to an agent that is registered, in the canary, in `grants`
+  when those are configured, and not revoked. Shared-pass and anonymous
+  callers are refused, as is the legacy protocol era.
+- **The connection must name exactly one agent.** A token that can reach
+  several agents subscribes through a URL scoped with `?agent=<id>`. The
+  URL's scope (`?agent=`, `?agents=`, `?group=`, combined) is counted
+  **before** any policy is applied: a scope naming two or more agents is
+  refused (`invalidParams`) even when the canary or `grants` would leave
+  only one of them eligible, and a run_task on such a URL is an ordinary
+  submission. Policy decides whether the one named agent is served
+  (`forbidden` when it is not), never which agent an ambiguous URL meant,
+  so widening a canary cannot change what an existing URL resolves to.
+- **Partitions are lazy.** A partition — its replay journal and up to 8
+  concurrent streams across all of the principal's credentials (one
+  credential may hold all 8; a ninth is refused with `resourceExhausted`)
+  — is allocated on the first `events/list` or
+  `events/stream` for that pair, never by an ordinary tool call. It is
+  released when its principal no longer holds any credential and it has no
+  open stream.
+- **Credentials are rechecked continuously.** At subscribe, before every
+  delivery and publication, and whenever the token file changes. Rotating a
+  token out ends the streams it opened.
+- **Revocation is immediate.** `hub.revoke(principal, agent)` ends the
+  pair's streams, denies new ones for the life of the process, and replaces
+  its replay epoch (see [Durability](#durability)).
+
+## Binding a submission to its listener
+
+A completion is only worth pushing if a listener for *that workflow* exists.
+The server learns this from one request header, `X-ClawConnect-Event-Binding`:
+a per-workflow random value matching `^[A-Za-z0-9_-]{16,128}$`, sent on the
+event stream request **and** on the `run_task` that should be bound to it.
+A request carrying a malformed value, or more than one value, is rejected
+with HTTP 400 before it reaches anything else. The server compares only a
+keyed hash of the value, and never logs or returns it.
+
+`run_task` becomes **live-only** — no watchdog, no job-store record, no
+transcript recovery, and a `task.completed` event when it finishes — only
+when every one of these holds on that request:
+
+1. the modern protocol era, with events enabled;
+2. the client declared the Events extension on this `tools/call`;
+3. a personal credential that is still configured;
+4. a URL resolving to exactly that one agent;
+5. the agent passes the canary (and any grants), and the pair is not revoked;
+6. the pair's partition exists and its journal accepts writes: not blocked,
+   and not known-unwritable after a failed durable write (such a journal
+   gets one probe write per refused submission, at most one in flight, and
+   the submission after a successful probe is live-only again);
+7. one valid `X-ClawConnect-Event-Binding`;
+8. an open stream on that partition, opened by the **same credential** with
+   the **same binding**, whose `notifications/events/active` write has
+   already **completed** (a confirmed-active stream).
+
+Anything less is an ordinary submission with every recovery path intact,
+and publishes nothing. In particular a stream that is still opening, one
+that has closed, one opened by another token of the same principal, or one
+carrying another workflow's binding does not vouch for the submission.
+
+When the task completes, its occurrence is published only if the credential
+that submitted it is still entitled and the partition is the same one it was
+submitted into. That is checked up front and again inside the partition's
+write queue: before the temp file is written (a completion that waited
+behind an earlier write publishes nothing if its credential was withdrawn
+meanwhile), at the commit boundary — after the temp file is synced, with no
+`await` between the check and the rename that replaces the snapshot, so a
+withdrawal during the sync commits nothing — and before the live emit. A
+withdrawal during the post-rename directory sync finds the occurrence already
+durable, so the journal suppresses that position in memory: it is not
+emitted, it is not delivered to any other open stream of the principal when
+that stream's next completion fills the hole before it, and an in-process
+resume skips it as though it had been delivered. The suppression is
+per-process state; if the server restarts after that rename (and before a
+`revoke()` replaces the pair's epoch), the replay store on disk still holds
+the occurrence, and a resume against the new process replays it, because a
+restarted process has no record of which credential's authorization was
+withdrawn. Whether the stream is still open does not matter: a client that
+disconnected after submitting is owed the occurrence on resume.
+
+**A replay store that stops taking writes ends the partition's streams.**
+The moment a durable commit fails, every open stream on that partition is
+terminated with `resourceExhausted` (`-32025`, `data.limit: "replayStore"`),
+and `streamsEndedUnwritable` counts it. Nothing could be published to them,
+and an open stream is exactly what a client submits live-only against, so it
+must not stay open looking healthy. While the journal is unwritable, every
+new `events/stream` first probes the store with one write and is refused with
+the same error, before `active`, if the probe fails; ordinary `run_task`
+keeps every recovery path meanwhile. Once a probe succeeds the stream
+activates normally, and a client that reconciles on activation (as the
+reference receiver does) settles the task whose publication failed with one
+`get_task` read.
+
+A partition whose first snapshot could not be written (a fresh replay
+directory without write permission, say) starts in the same unwritable
+state, is reported in `degradedStores`, and recovers the same way: the first
+probe after the directory becomes writable persists the epoch and
+subscriptions activate. The one state no probe clears is an unreadable
+snapshot that could not be moved aside: the journal is then **blocked**, so
+nothing overwrites the only copy of that evidence, and every subscription is
+refused while this process runs. Moving the file aside and restarting clears
+it; `revoke()` also preserves the file before replacing the epoch, but ends
+the pair's access for the life of the process.
+
+Within one process every durable operation on a pair's journal file — a
+publication, a probe, a revocation's replacement epoch — runs in one
+serialized queue: the hub keeps the pair's journal across partition release
+and reallocation and hands that same journal to `revoke()`. A write still in
+flight from a released partition therefore finishes before a replacement
+epoch is written, and can never land on top of it.
 
 ## Replay and the cursor contract
 
 The event type is registered with the SDK's `replay: false`; a `ctx.use()`
 middleware around `events/stream` owns every cursor on the wire. A cursor is
-`<epoch>.<sequence>`, where the epoch names one journal lifetime per grant.
+`<epoch>.<sequence>`, where the epoch names one journal lifetime per partition.
 
 | Client sends | Server answers |
 |---|---|
@@ -57,11 +185,13 @@ middleware around `events/stream` owns every cursor on the wire. A cursor is
 | a retained cursor of this epoch | `truncated: false`, every later occurrence, in order |
 | the head | `truncated: false`, nothing replayed, live from there |
 | below the retained floor (count or age eviction) | `truncated: true`, the retained suffix |
-| another epoch, another grant's cursor, malformed, non-canonical, or ahead of the head | `truncated: true`, the retained suffix |
+| another epoch, another partition's cursor, malformed, non-canonical, or ahead of the head | `truncated: true`, the retained suffix |
 | `maxAgeMs` that excludes a retained occurrence | `truncated: true`, the suffix within the window |
 
-`truncated: true` means "you may have missed something": reconcile through
-`list_tasks`/`check_task` once, then continue from the cursor you were given.
+`truncated: true` means "you may have missed something": reconcile each
+outstanding task with **one** `get_task({ taskId, detail: "core" })`, then
+continue from the cursor you were given (see
+[Reconciliation](#reconciliation-and-unresolved-outcomes)).
 
 Delivery ordering is fixed: the `active` notification carries the starting
 cursor, the replayed suffix follows, and live occurrences are delivered
@@ -72,10 +202,12 @@ by count or age — say its own live emit failed and the bound has since
 passed), the later occurrence is **not** delivered: the stream ends without
 writing it, the client resumes from the last cursor it was actually given,
 and that resume is answered `truncated: true`. A stream never advances a
-cursor across an occurrence it did not deliver. Heartbeats carry the last
+cursor across an owed occurrence it did not deliver (occurrences suppressed
+in memory after a post-rename credential withdrawal are skipped by design
+rather than owed). Heartbeats carry the last
 position actually delivered, so a heartbeat cursor is always safe to resume
 from, and like every other write they are sent only while the stream's
-grant and credential are still valid.
+pair and credential are still entitled.
 
 ### Durability
 
@@ -83,7 +215,7 @@ With `replayStoreDir`, every occurrence is **committed before it is
 delivered live**: the snapshot is written to a 0600 temp file, fsynced,
 renamed over the old one, and the directory is fsynced. A failed commit is
 counted as `publishFailed` and nothing is emitted. Snapshot files are named
-by a hash of the grant and contain no principal or agent name.
+by a hash of the pair and contain no principal or agent name.
 
 A restarted server reloads each snapshot, validates it completely, prunes it
 to the limits, and keeps its epoch, so a cursor issued before the restart
@@ -92,18 +224,18 @@ retention bounds (`maxEvents` and `maxAgeMs`) while the producer is stopped.
 If occurrences expire before restart, pruning advances the floor and the old
 cursor resumes with `truncated: true`. A snapshot that fails validation is renamed to
 `<file>.corrupt-<timestamp>` and reported through `get_connection_info`'s
-`degradedStores` (kind `event-replay`); the grant starts a fresh epoch, and
+`degradedStores` (kind `event-replay`); the partition starts a fresh epoch, and
 every older cursor reads as truncated. If the unreadable file cannot be moved
-aside, that grant **refuses to write** rather than overwrite the only copy —
+aside, that partition **refuses to write** rather than overwrite the only copy —
 the same rule the job and attachment stores follow.
 
-Revoking a grant (`hub.revoke(principal, agent)`) ends its streams and
-denies new ones immediately, then replaces the grant's epoch on disk. If
-that write fails (an unwritable directory), `revoke()` rejects and the
-failure is reported in `degradedStores`; access stays denied, but the old
-snapshot — and every cursor into it — is still on disk. **Call `revoke()`
-again** once the store is writable; it retries the replacement and resolves
-only when the new epoch is durable.
+Revoking a pair (`hub.revoke(principal, agent)`) ends its streams and
+denies new ones immediately, then replaces the pair's epoch on disk. If
+that write fails (an unwritable or missing directory), `revoke()` rejects;
+access stays denied, but the old snapshot — and every cursor into it — is
+still on disk. **Call `revoke()` again** once the store is usable; it
+retries whatever is still outstanding (opening the journal as well as
+replacing the epoch) and resolves only when the new epoch is durable.
 
 **One producer per `replayStoreDir`.** The journal keeps each snapshot in
 memory and replaces the file wholesale on every commit, with no lock or
@@ -111,7 +243,7 @@ compare-and-swap. A directory must be owned by exactly one producer process
 at a time: restarting a producer on the same directory is supported when
 the old process has exited first, but two processes writing the same
 directory concurrently (overlapping restarts, two replicas sharing a
-volume) is unsupported in this pilot — each would overwrite the other's
+volume) is unsupported — each would overwrite the other's
 occurrences and epoch, invalidating cursors the other already issued.
 
 **What replay cannot recover.** A live-only submission is never written
@@ -119,16 +251,50 @@ where running-job restart recovery would adopt it (that is what makes it
 live-only). Replay preserves only completion occurrences that were
 *committed*; a producer that dies after the task finished upstream but
 before committing its occurrence loses that completion. Replay cannot
-reconstruct it, and because the job was live-only, `check_task` and the
-other task tools may not find it after the restart either. Treat a
-live-only task whose completion never arrives as unknown, not as pending.
+reconstruct it, and because the job was live-only, the task tools will not
+find it after the restart either. Treat a live-only task whose completion
+never arrives as unknown, not as pending.
+
+Without `CLAWCONNECT_TASK_EVENTS_DIR` the journal is in memory, with the same
+bounds and cursor rules; a producer restart starts a new epoch, and every
+older cursor reads as truncated.
+
+## Reconciliation and unresolved outcomes
+
+A receiver that may have missed an occurrence — its stream resumed with
+`truncated: true`, or it reconnected at all while a task was outstanding —
+reads each outstanding task **once**: `get_task({ taskId, detail: "core" })`.
+Not `check_task`, not a loop: one bounded read per task, claimed durably
+before it is sent so a restart does not repeat it.
+
+| The read answers | Meaning |
+|---|---|
+| `completed`, same task and agent, `terminalReason: "live-final"` | settled: continue exactly as if the event had arrived |
+| still running | unresolved |
+| `completed` without a live final, or any other status (`completed_no_summary`, `error`, `cancelled`) | unresolved |
+| not found | unresolved — the finished job was evicted by retention, or the producer restarted (a live-only job is never persisted; with durable replay the event itself usually arrives first) |
+| an error, a different task or agent, a malformed answer, or no answer in time | unresolved |
+
+Unresolved ends **snapshot reads** for that task: do not read again, poll,
+or resubmit — the task may already have run. Hand it to a human or
+supervisor. It does not close the stream: the subscription stays open, and
+if a genuine `task.completed` for that task arrives later (it was still
+running when read), it still wakes the thread, once, like any other event.
+A replayed event that arrives first makes the read unnecessary, so a
+receiver should let the replay drain before reading.
 
 ## What a receiver must do
 
 The server guarantees an occurrence is committed before it is pushed and is
 replayable within the limits. Waking an agent **at most once** is the
-receiver's job. `apps/chatgpt/test/events-host.ts` is a reference receiver;
-its rules:
+receiver's job. [`examples/task-events-receiver`](../../examples/task-events-receiver/README.md)
+is a reference receiver, consumed by this repository's tests and pilot.
+
+Before anything else, it registers the continuation and its binding
+durably, subscribes, and waits for the stream to be confirmed active
+**before** submitting `run_task` with the same binding. It submits at most
+once: a failed or timed-out submission is recorded unresolved, never
+retried. Then its rules for each occurrence:
 
 1. Persist the event and its cursor in one transaction before acting on it.
    A duplicate (`eventId` already stored) is acknowledged and ignored.
@@ -199,7 +365,7 @@ picked up again from the inbox) or after `turn/start` reached a host whose
 history is readable and durable; anything else is `uncertain`, not
 retried.
 
-## Proving it: the pilot
+## Proving it: the fixture pilot
 
 ```bash
 pnpm --filter chatgpt exec tsx test/events-pilot.ts           # protocol fixture
@@ -209,9 +375,10 @@ pnpm --filter chatgpt exec tsx test/events-pilot.ts --live    # real gateway
 Each scenario runs a real `codex app-server` (in a throwaway `CODEX_HOME`)
 as the idle agent, the real `createApp` producer in its own subprocess, and
 receivers as forked children, so a crash is a real SIGKILL. Scenarios:
-`happy`, `duplicate_concurrent`, `disconnect_replay`, `producer_restart`
-(SIGKILL the producer, start a new one on the same replay store behind the
-same endpoint), `fast_completion/*`, `receiver_restart/<crash point>` for all
+`happy`, `duplicate_concurrent`, `disconnect_replay` (the receiver drops
+its stream after submitting), `producer_restart` (SIGKILL the producer after
+the submission, start a new one on the same replay store behind the same
+endpoint), `fast_completion/*`, `receiver_restart/<crash point>` for all
 seven crash points, and a negative control that polls the ordinary way.
 
 A zero-poll judge reads four boundaries and fails on any read that is not
@@ -219,7 +386,7 @@ the event:
 
 | Boundary | Recorded by | A poll is |
 |---|---|---|
-| MCP | capture proxy in front of the producer | `events/poll`, or a `check_task`/`get_task`/`list_tasks`/`get_session`/`list_sessions` call |
+| MCP | capture proxy in front of the producer | `events/poll`, or a `check_task`/`get_task`/`list_tasks`/`get_session`/`list_sessions` call — except a `get_task` with `detail: "core"` for a distinct task, within the scenario's reconciliation allowance (one where the receiver can reconnect while its task is outstanding, otherwise zero) |
 | Gateway | fixture log, or the live forwarding proxy | any RPC besides `connect` and `chat.send` |
 | Core | the producer's session path counters | any non-zero counter: watchdog, reconcile round, transcript or restart recovery, terminal recheck, `waitForJob` |
 | Host | wire-level attempt counting on the agent host, over the scenario's whole wire interval | a second `turn/start` attempt, a `turn/start` or history read no known party issued, a history read outside the one startup reconciliation pass |
@@ -275,9 +442,12 @@ survives in either.
 
 - The MCP Events extension is not in the published client support matrix;
   neither ChatGPT nor Claude subscribes to it today. The receiver is yours.
+- **No confirmed listener at submit time, no event.** The server runs the
+  task the ordinary way and publishes nothing for it. Subscribe and wait for
+  `notifications/events/active` before submitting.
 - Replay is bounded: past `maxEvents` or `maxAgeMs`, a resuming client is
-  told `truncated: true` and must reconcile through the ordinary tools.
-- Without `replayStoreDir`, a restart starts a new epoch, and every older
-  cursor reads as truncated.
-- Only `task.completed` exists. Failure, cancellation, and needs-human states
-  still reach a caller through `check_task`.
+  told `truncated: true` and reconciles with one `get_task` per task.
+- Without `CLAWCONNECT_TASK_EVENTS_DIR`, a restart starts a new epoch, and
+  every older cursor reads as truncated.
+- Only `task.completed` exists. Failed and cancelled outcomes are not
+  pushed; the one reconciliation read reports them as unresolved.

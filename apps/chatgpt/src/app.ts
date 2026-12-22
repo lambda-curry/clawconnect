@@ -26,7 +26,12 @@ import {
 } from "./ui-meta.js";
 
 import { streamResponseBody } from "./http-stream.js";
-import { TaskEventsHub, type TaskEventsOptions } from "./task-events.js";
+import {
+  EVENT_BINDING_HEADER,
+  eventBindingOf,
+  TaskEventsHub,
+  type TaskEventsOptions,
+} from "./task-events.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 // scripts/build-widget.mjs always writes to <package root>/dist/widget.html.
@@ -53,12 +58,13 @@ export interface CreateAppOptions {
    */
   agentSessionRuntimes?: AgentSessionRuntimeRegistry;
   /**
-   * Opt-in pilot: push-only `task.completed` events (see task-events.ts) for
-   * an explicit allowlist of (personal-token principal, agent) grants.
-   * Omitted — the default, and what the shipped binary passes — no request
-   * is served Events and every submission keeps transcript recovery.
+   * Push-only `task.completed` events (see task-events.ts), on by default:
+   * eligibility is derived from the registry and the personal-token set, so
+   * omitted means "enabled for every registered agent". `false` disables
+   * Events entirely — no request is served Events and every submission keeps
+   * transcript recovery.
    */
-  taskEvents?: TaskEventsOptions;
+  taskEvents?: TaskEventsOptions | false;
 }
 
 export interface App {
@@ -158,9 +164,10 @@ export function createApp(registry: AgentRegistry, opts: CreateAppOptions = {}):
     "MCP-Protocol-Version",
     "Mcp-Method",
     "Mcp-Name",
+    EVENT_BINDING_HEADER,
   ];
   const ALLOWED_PREFLIGHT_HEADER =
-    /^(?:content-type|authorization|mcp-session-id|mcp-protocol-version|mcp-method|mcp-name|mcp-param-[a-z0-9_-]+)$/i;
+    /^(?:content-type|authorization|mcp-session-id|mcp-protocol-version|mcp-method|mcp-name|mcp-param-[a-z0-9_-]+|x-clawconnect-event-binding)$/i;
 
   function corsHeaders(req: IncomingMessage): Record<string, string> {
     const requestedHeaders = String(req.headers["access-control-request-headers"] ?? "")
@@ -256,23 +263,31 @@ export function createApp(registry: AgentRegistry, opts: CreateAppOptions = {}):
   const credentialIdOf = (token: string) =>
     createHmac("sha256", CREDENTIAL_KEY).update(token).digest("base64url");
 
-  const taskEvents = opts.taskEvents
-    ? new TaskEventsHub(
-        registry,
-        opts.taskEvents,
-        {
-          isActive: (principal, credentialId) => {
-            for (const [token, name] of getUserTokens()) {
-              if (name === principal && credentialIdOf(token) === credentialId) return true;
-            }
-            return false;
+  /**
+   * A workflow's event binding is matched by the same keyed HMAC, so the raw
+   * value never sits in handler context, a log line, or the hub's state.
+   */
+  const bindingIdOf = (binding: string) =>
+    createHmac("sha256", CREDENTIAL_KEY).update(`binding:${binding}`).digest("base64url");
+
+  const taskEvents =
+    opts.taskEvents !== false
+      ? new TaskEventsHub(
+          registry,
+          opts.taskEvents ?? {},
+          {
+            isActive: (principal, credentialId) => {
+              for (const [token, name] of getUserTokens()) {
+                if (name === principal && credentialIdOf(token) === credentialId) return true;
+              }
+              return false;
+            },
+            hasAny: (principal) => [...getUserTokens().values()].includes(principal),
           },
-          hasAny: (principal) => [...getUserTokens().values()].includes(principal),
-        },
-        // An unreadable replay snapshot reaches get_connection_info's degradedStores.
-        (degradation) => pool.reportDegradation(degradation),
-      )
-    : undefined;
+          // An unreadable replay snapshot reaches get_connection_info's degradedStores.
+          (degradation) => pool.reportDegradation(degradation),
+        )
+      : undefined;
 
   /**
    * Personal tokens: MCP_USER_TOKENS="Name:tok1,Other:tok2,...". A personal
@@ -293,67 +308,74 @@ export function createApp(registry: AgentRegistry, opts: CreateAppOptions = {}):
    */
   const MCP_USER_TOKENS_FILE = process.env.MCP_USER_TOKENS_FILE?.trim();
 
-  function addToken(target: Map<string, string>, name: string, token: string, source: string) {
+  // Token loading logs aggregates only: counts, never a principal name, a
+  // token, or any fragment of an entry that failed to parse.
+  /** Adds one token; false when it duplicates one already loaded (the first keeps it). */
+  function addToken(target: Map<string, string>, name: string, token: string): boolean {
     const cleanName = name.trim();
     const cleanToken = token.trim();
-    if (!cleanName || !cleanToken) return;
-    if (target.has(cleanToken)) {
-      console.warn(
-        `[mcp] ${source}: duplicate token for "${cleanName}" collides with "${target.get(cleanToken)}" — skipped`,
-      );
-      return;
-    }
+    if (!cleanName || !cleanToken) return true;
+    if (target.has(cleanToken)) return false;
     target.set(cleanToken, cleanName);
+    return true;
+  }
+
+  function reportSkipped(source: string, skipped: { malformed: number; duplicate: number }) {
+    if (skipped.malformed > 0)
+      console.warn(`[mcp] ${source}: skipped ${skipped.malformed} malformed token entr${skipped.malformed === 1 ? "y" : "ies"}`);
+    if (skipped.duplicate > 0)
+      console.warn(`[mcp] ${source}: skipped ${skipped.duplicate} duplicate token${skipped.duplicate === 1 ? "" : "s"}`);
+  }
+
+  function describeTokens(tokens: Map<string, string>): string {
+    const principals = new Set(tokens.values()).size;
+    return `${tokens.size} token(s) for ${principals} principal(s)`;
   }
 
   function parseTokenCsv(raw: string | undefined, source: string): Map<string, string> {
     const tokens = new Map<string, string>();
+    const skipped = { malformed: 0, duplicate: 0 };
     for (const pair of (raw ?? "").split(",")) {
       const trimmed = pair.trim();
       if (!trimmed) continue;
       const sep = trimmed.indexOf(":");
       const name = sep > 0 ? trimmed.slice(0, sep).trim() : "";
       const token = sep > 0 ? trimmed.slice(sep + 1).trim() : "";
-      if (!name || !token) {
-        console.warn(
-          `[mcp] ${source} entry "${trimmed.slice(0, 16)}..." is not "Name:token" — skipped`,
-        );
-        continue;
-      }
-      addToken(tokens, name, token, source);
+      if (!name || !token) skipped.malformed += 1;
+      else if (!addToken(tokens, name, token)) skipped.duplicate += 1;
     }
+    reportSkipped(source, skipped);
     return tokens;
   }
 
   function parseTokenJson(raw: string, source: string): Map<string, string> {
     const parsed = JSON.parse(raw) as unknown;
     const tokens = new Map<string, string>();
+    const skipped = { malformed: 0, duplicate: 0 };
+    const add = (name: unknown, token: unknown) => {
+      if (typeof name !== "string" || typeof token !== "string") skipped.malformed += 1;
+      else if (!addToken(tokens, name, token)) skipped.duplicate += 1;
+    };
     if (Array.isArray(parsed)) {
       for (const entry of parsed) {
-        if (!entry || typeof entry !== "object") continue;
-        const { name, token } = entry as Record<string, unknown>;
-        if (typeof name === "string" && typeof token === "string")
-          addToken(tokens, name, token, source);
+        if (!entry || typeof entry !== "object") skipped.malformed += 1;
+        else add((entry as Record<string, unknown>).name, (entry as Record<string, unknown>).token);
       }
-      return tokens;
+    } else if (parsed && typeof parsed === "object") {
+      const obj = parsed as Record<string, unknown>;
+      const record =
+        obj.tokens && typeof obj.tokens === "object" && !Array.isArray(obj.tokens)
+          ? (obj.tokens as Record<string, unknown>)
+          : obj;
+      for (const [name, token] of Object.entries(record)) add(name, token);
     }
-    if (!parsed || typeof parsed !== "object") return tokens;
-    const obj = parsed as Record<string, unknown>;
-    const record =
-      obj.tokens && typeof obj.tokens === "object" && !Array.isArray(obj.tokens)
-        ? (obj.tokens as Record<string, unknown>)
-        : obj;
-    for (const [name, token] of Object.entries(record)) {
-      if (typeof token === "string") addToken(tokens, name, token, source);
-    }
+    reportSkipped(source, skipped);
     return tokens;
   }
 
   const ENV_USER_TOKENS = parseTokenCsv(process.env.MCP_USER_TOKENS, "MCP_USER_TOKENS");
   if (ENV_USER_TOKENS.size > 0) {
-    console.log(
-      `[mcp] env personal tokens loaded for: ${[...ENV_USER_TOKENS.values()].join(", ")}`,
-    );
+    console.log(`[mcp] env personal tokens loaded: ${describeTokens(ENV_USER_TOKENS)}`);
   }
   if (MCP_USER_TOKENS_FILE) {
     console.log(`[mcp] runtime token file enabled: ${MCP_USER_TOKENS_FILE}`);
@@ -384,12 +406,15 @@ export function createApp(registry: AgentRegistry, opts: CreateAppOptions = {}):
       fileTokenMtimeMs = mtimeMs;
       // The credential set changed: end any stream a withdrawn token opened.
       if (taskEvents) queueMicrotask(() => taskEvents.revalidate());
-      console.log(
-        `[mcp] runtime personal tokens loaded for: ${[...fileTokenCache.values()].join(", ") || "(none)"}`,
-      );
+      console.log(`[mcp] runtime personal tokens loaded: ${describeTokens(fileTokenCache)}`);
+      const shadowed = [...fileTokenCache.keys()].filter((token) => ENV_USER_TOKENS.has(token)).length;
+      if (shadowed > 0)
+        console.warn(`[mcp] ${MCP_USER_TOKENS_FILE}: ${shadowed} token(s) duplicate MCP_USER_TOKENS and are ignored`);
     } catch (err) {
+      // Never the message: a JSON parse error quotes the file's own contents.
+      const code = (err as NodeJS.ErrnoException).code;
       console.warn(
-        `[mcp] failed to read token file ${MCP_USER_TOKENS_FILE}: ${(err as Error).message}`,
+        `[mcp] failed to read token file ${MCP_USER_TOKENS_FILE}: ${code ?? (err as Error).name}`,
       );
     }
     return fileTokenCache;
@@ -397,8 +422,8 @@ export function createApp(registry: AgentRegistry, opts: CreateAppOptions = {}):
 
   function getUserTokens(): Map<string, string> {
     const merged = new Map(ENV_USER_TOKENS);
-    for (const [token, name] of loadFileTokens())
-      addToken(merged, name, token, MCP_USER_TOKENS_FILE ?? "token file");
+    // A file token that repeats an env token stays with the env principal.
+    for (const [token, name] of loadFileTokens()) addToken(merged, name, token);
     return merged;
   }
 
@@ -430,7 +455,10 @@ export function createApp(registry: AgentRegistry, opts: CreateAppOptions = {}):
     return null;
   }
 
-  function authInfoFor(caller: { identity: Identity; credentialId?: string }): AuthInfo {
+  function authInfoFor(
+    caller: { identity: Identity; credentialId?: string },
+    eventBindingId?: string,
+  ): AuthInfo {
     const { identity, credentialId } = caller;
     return {
       // Authentication is complete before the SDK entry runs. Do not copy a
@@ -438,7 +466,11 @@ export function createApp(registry: AgentRegistry, opts: CreateAppOptions = {}):
       token: "validated-by-clawconnect",
       clientId: identity.user ?? (identity.legacy ? "legacy-shared-token" : "anonymous"),
       scopes: [],
-      extra: { identity, ...(credentialId ? { credentialId } : {}) },
+      extra: {
+        identity,
+        ...(credentialId ? { credentialId } : {}),
+        ...(eventBindingId ? { eventBindingId } : {}),
+      },
     };
   }
 
@@ -490,9 +522,14 @@ export function createApp(registry: AgentRegistry, opts: CreateAppOptions = {}):
     const scope = resolveScope(requestUrl);
     const identity = (ctx.authInfo?.extra?.identity as Identity | undefined) ?? { user: null };
     const credentialId = ctx.authInfo?.extra?.credentialId as string | undefined;
+    const bindingId = ctx.authInfo?.extra?.eventBindingId as string | undefined;
     const extensions = buildExtensionsCapability(WIDGET_ENABLED);
     const eventsRequest = { era: ctx.era, identity, credentialId, url: requestUrl };
-    const events = taskEvents?.extensionFor(eventsRequest);
+    // Modern-era only: the SDK has already cross-checked Mcp-Method against
+    // the body before this factory runs, so it names the request's method.
+    const method =
+      ctx.era === "modern" ? (ctx.requestInfo?.headers.get("mcp-method") ?? undefined) : undefined;
+    const events = taskEvents?.extensionFor({ ...eventsRequest, ...(method ? { method } : {}) });
 
     const server = new McpServer(
       {
@@ -536,7 +573,11 @@ export function createApp(registry: AgentRegistry, opts: CreateAppOptions = {}):
         ? {
             liveOnlyFor: (agent, call) =>
               taskEvents.liveOnlyFor(
-                { ...eventsRequest, clientExtensions: call.clientExtensions ?? [] },
+                {
+                  ...eventsRequest,
+                  clientExtensions: call.clientExtensions ?? [],
+                  ...(bindingId ? { bindingId } : {}),
+                },
                 agent,
               ),
           }
@@ -629,6 +670,23 @@ export function createApp(registry: AgentRegistry, opts: CreateAppOptions = {}):
         return;
       }
 
+      const binding = eventBindingOf(req.rawHeaders);
+      if (binding === null) {
+        req.resume();
+        res.writeHead(400, { "Content-Type": "application/json", Connection: "close" });
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: null,
+            error: {
+              code: -32600,
+              message: `Invalid ${EVENT_BINDING_HEADER}: send exactly one value of 16-128 characters from [A-Za-z0-9_-]`,
+            },
+          }),
+        );
+        return;
+      }
+
       if (req.method === "POST" && !isJsonContentType(req.headers["content-type"])) {
         res.writeHead(415, { "Content-Type": "application/json" });
         res.end(
@@ -648,7 +706,9 @@ export function createApp(registry: AgentRegistry, opts: CreateAppOptions = {}):
 
       console.log(`[mcp] ${req.method} method=${String(req.headers["mcp-method"] ?? "unknown")}`);
 
-      const webResponse = await mcpHandler.fetch(webRequest, { authInfo: authInfoFor(caller) });
+      const webResponse = await mcpHandler.fetch(webRequest, {
+        authInfo: authInfoFor(caller, binding ? bindingIdOf(binding) : undefined),
+      });
       const headers = Object.fromEntries(webResponse.headers.entries());
       res.writeHead(webResponse.status, { ...corsHeaders(req), ...headers });
       await streamResponseBody(webResponse.body, res).catch((error: unknown) => {

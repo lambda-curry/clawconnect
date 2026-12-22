@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vite-plus/test";
-import { createServer, type Server } from "node:http";
+import { createServer, request as httpRequest, type Server } from "node:http";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -786,5 +786,96 @@ describe("production entrypoint wiring — agent-session runtimes", () => {
     const sessions = pool.forAgent("test-agent").sessions;
     expect(sessions.hasAgentSessionRuntime("example-runtime")).toBe(false);
     expect(sessions.hasAgentSessionRuntime("claude-fleet")).toBe(false);
+  });
+});
+
+describe("X-ClawConnect-Event-Binding at the HTTP boundary", () => {
+  const VALID = "workflow-binding_0123456789";
+
+  /** A raw request, so a header can be sent twice — fetch() would merge the values. */
+  function rawPost(url: string, headers: Record<string, string | string[]>, body: unknown) {
+    return new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = httpRequest(url, { method: "POST", agent: false }, (res) => {
+        let text = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk: string) => (text += chunk));
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, body: text }));
+      });
+      req.on("error", reject);
+      req.setHeader("Content-Type", "application/json");
+      req.setHeader("Accept", "application/json, text/event-stream");
+      for (const [name, value] of Object.entries(headers)) req.setHeader(name, value);
+      req.end(JSON.stringify(body));
+    });
+  }
+
+  const initialize = () => ({
+    jsonrpc: "2.0",
+    id: ++rpcId,
+    method: "initialize",
+    params: INIT_PARAMS("2025-11-25"),
+  });
+
+  async function quietly<T>(fn: () => Promise<T>): Promise<{ value: T; logged: string }> {
+    const lines: string[] = [];
+    const saved = {
+      log: console.log,
+      warn: console.warn,
+      error: console.error,
+      info: console.info,
+    };
+    for (const level of ["log", "warn", "error", "info"] as const) {
+      console[level] = (...args: unknown[]) => lines.push(args.map(String).join(" "));
+    }
+    try {
+      return { value: await fn(), logged: lines.join("\n") };
+    } finally {
+      Object.assign(console, saved);
+    }
+  }
+
+  it("is allowed through browser preflight", async () => {
+    const { url } = await startTestApp({ widgetEnabled: false });
+    const res = await fetch(url, {
+      method: "OPTIONS",
+      headers: {
+        Origin: "https://example.test",
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "content-type, x-clawconnect-event-binding",
+      },
+    });
+    expect(res.status).toBe(204);
+    expect(res.headers.get("access-control-allow-headers")?.toLowerCase()).toContain(
+      "x-clawconnect-event-binding",
+    );
+  });
+
+  it("passes one well-formed value through to an ordinary request", async () => {
+    const { url } = await startTestApp({ widgetEnabled: false });
+    const res = await rawPost(url, { "X-ClawConnect-Event-Binding": VALID }, initialize());
+    expect(res.status).toBe(200);
+    expect(res.body).toContain("protocolVersion");
+  });
+
+  it.each([
+    ["too short", ["short-binding"]],
+    ["outside the alphabet", ["binding.with.dots.0123"]],
+    ["too long", ["b".repeat(129)]],
+    ["empty", [""]],
+    ["sent twice", [VALID, VALID]],
+    ["two values in one line", [`${VALID},${VALID}`]],
+  ])("rejects a binding %s with 400, without echoing or logging it", async (_label, values) => {
+    const { url } = await startTestApp({ widgetEnabled: false });
+    const header = values.length === 1 ? values[0]! : values;
+    const { value: res, logged } = await quietly(() =>
+      rawPost(url, { "X-ClawConnect-Event-Binding": header }, initialize()),
+    );
+    expect(res.status).toBe(400);
+    const parsed = JSON.parse(res.body) as { error?: { code: number; message: string } };
+    expect(parsed.error?.code).toBe(-32600);
+    for (const value of values.filter((v) => v.length > 0)) {
+      expect(res.body).not.toContain(value);
+      expect(logged).not.toContain(value);
+    }
   });
 });

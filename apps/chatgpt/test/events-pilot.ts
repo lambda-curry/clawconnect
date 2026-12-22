@@ -39,12 +39,21 @@
  */
 import { fork, type ChildProcess } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { homedir, hostname, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { HostMirror, routeHostMessage } from "./receiver-host-mirror.ts";
 
 const SELF = fileURLToPath(import.meta.url);
 const IS_RECEIVER = process.argv.includes("--receiver");
@@ -82,7 +91,11 @@ function makeSanitizer(secrets: string[]) {
   return walk;
 }
 
-function appendTrace(tracePath: string, sanitize: (v: unknown) => unknown, line: Record<string, unknown>) {
+function appendTrace(
+  tracePath: string,
+  sanitize: (v: unknown) => unknown,
+  line: Record<string, unknown>,
+) {
   // Synchronous: a line written here survives a SIGKILL that may follow, and
   // file order is the cross-process order.
   appendFileSync(tracePath, `${JSON.stringify(sanitize(line))}\n`);
@@ -112,10 +125,19 @@ interface ReceiverInit {
   done: Array<{ threadId: string; turnId: string; output: string; status: string }>;
 }
 
+/**
+ * The pilot's continuation text: deterministic in the claim's id and the
+ * continuation key, so a restarted receiver can find it in host history, and
+ * asking for a reply that names the key, so the turn's output proves which
+ * continuation woke it.
+ */
+const continuationPrompt = (input: { key: string; clientMessageId: string }) =>
+  `[dispatch ${input.clientMessageId}] Reply with exactly CONTINUED-${input.key} and nothing else.`;
+
 async function runReceiverChild(): Promise<void> {
-  const { ContinuationStore, Receiver } = await import("./events-host.ts");
-  type CrashPoint = import("./events-host.ts").CrashPoint;
-  type HostHistory = import("./events-host.ts").HostHistory;
+  const { ContinuationStore, Receiver } = await import("@clawconnect/task-events-receiver");
+  type CrashPoint = import("@clawconnect/task-events-receiver").CrashPoint;
+  type HostHistory = import("@clawconnect/task-events-receiver").HostHistory;
   const send = (m: Record<string, unknown>) => process.send?.(m);
   let seq = 0;
   const pending = new Map<number, { resolve: (v: never) => void; reject: (e: Error) => void }>();
@@ -124,19 +146,20 @@ async function runReceiverChild(): Promise<void> {
   const request = <T>(m: Record<string, unknown>) => {
     const id = ++seq;
     send({ ...m, id });
-    return new Promise<T>((resolve, reject) => pending.set(id, { resolve: resolve as (v: never) => void, reject }));
+    return new Promise<T>((resolve, reject) =>
+      pending.set(id, { resolve: resolve as (v: never) => void, reject }),
+    );
   };
   let historyRequests = 0;
+  const mirror = new HostMirror();
   const host = {
-    idle: new Map<string, boolean>(),
-    done: [] as Array<{ threadId: string; turnId: string; output: string; status: string }>,
     pass: "",
     isIdle(threadId: string) {
-      return this.idle.get(threadId) === true;
+      return mirror.isIdle(threadId);
     },
     startTurn(threadId: string, text: string, clientMessageId: string) {
       // The host flips the thread busy the moment it accepts a turn; mirror that now.
-      this.idle.set(threadId, false);
+      mirror.setIdle(threadId, false);
       return request<{ turnId: string }>({ type: "start_turn", threadId, text, clientMessageId });
     },
     handedOff(clientMessageId: string) {
@@ -145,63 +168,81 @@ async function runReceiverChild(): Promise<void> {
     },
     readHistory(threadId: string) {
       historyRequests += 1;
-      return request<HostHistory>({ type: "read_history", threadId, pass: this.pass, request: historyRequests });
+      return request<HostHistory>({
+        type: "read_history",
+        threadId,
+        pass: this.pass,
+        request: historyRequests,
+      });
     },
     completedTurns() {
-      return [...this.done];
+      return [...mirror.done];
     },
   };
   let receiver: InstanceType<typeof Receiver> | undefined;
   let store: InstanceType<typeof ContinuationStore> | undefined;
   const report = (err: unknown) => send({ type: "error", error: String(err) });
 
+  /** Builds and starts the receiver; the host snapshot in `c` is already applied. */
+  const startReceiver = async (c: ReceiverInit) => {
+    let user = "";
+    try {
+      user = userInfo().username;
+    } catch {}
+    const sanitize = makeSanitizer(
+      [...c.receiverSecrets, homedir(), tmpdir(), hostname(), user, process.env.HOME ?? ""].filter(
+        Boolean,
+      ),
+    );
+    store = new ContinuationStore(c.dbPath);
+    host.pass = c.name;
+    receiver = new Receiver({
+      store,
+      receiverId: c.receiverId,
+      key: c.key,
+      url: c.url,
+      token: c.token,
+      host,
+      prompt: continuationPrompt,
+      crashAt: c.crashAt as CrashPoint | undefined,
+      crash: () => {
+        process.kill(process.pid, "SIGKILL");
+        throw new Error("unreachable after SIGKILL");
+      },
+      trace: (phase, data) => {
+        appendTrace(c.tracePath, sanitize, {
+          at: Date.now(),
+          scenario: c.scenario,
+          process: c.name,
+          phase,
+          ...data,
+        });
+        send({ type: "trace", phase, data: sanitize(data ?? {}) });
+      },
+    });
+    await receiver.start();
+    send({ type: "ready" });
+  };
+
   process.on("message", (raw) => {
     const m = raw as Record<string, unknown> & { type: string };
+    // Host state (init's snapshot, idle, turn ends) is applied right here,
+    // synchronously and in IPC order; only the follow-up work is async.
+    const hostWork = routeHostMessage(mirror, m, {
+      init: () => startReceiver(m as unknown as ReceiverInit),
+      idle: async () => {
+        await receiver?.onIdle().catch(report);
+      },
+      completed: async (turn) => {
+        await receiver?.onTurnCompleted(turn.turnId, turn.output, turn.status).catch(report);
+      },
+    });
+    if (hostWork) {
+      void hostWork.catch(report);
+      return;
+    }
     void (async () => {
       switch (m.type) {
-        case "init": {
-          const c = m as unknown as ReceiverInit;
-          const { hostname: hostOf, tmpdir: tmpOf, userInfo: userOf, homedir: homeOf } = await import("node:os");
-          let user = "";
-          try {
-            user = userOf().username;
-          } catch {}
-          const sanitize = makeSanitizer(
-            [...c.receiverSecrets, homeOf(), tmpOf(), hostOf(), user, process.env.HOME ?? ""].filter(Boolean),
-          );
-          store = new ContinuationStore(c.dbPath);
-          for (const [t, v] of Object.entries(c.idle)) host.idle.set(t, v);
-          host.done.push(...c.done);
-          host.pass = c.name;
-          receiver = new Receiver({
-            store,
-            receiverId: c.receiverId,
-            key: c.key,
-            url: c.url,
-            token: c.token,
-            host,
-            crashAt: c.crashAt as CrashPoint | undefined,
-            crash: () => {
-              process.kill(process.pid, "SIGKILL");
-              throw new Error("unreachable after SIGKILL");
-            },
-            trace: (phase, data) => {
-              appendTrace(c.tracePath, sanitize, { at: Date.now(), scenario: c.scenario, process: c.name, phase, ...data });
-              send({ type: "trace", phase, data: sanitize(data ?? {}) });
-            },
-          });
-          await receiver.start();
-          send({ type: "ready" });
-          break;
-        }
-        case "idle":
-          host.idle.set(String(m.threadId), m.idle === true);
-          if (m.idle === true) await receiver?.onIdle().catch(report);
-          break;
-        case "turn_completed":
-          host.done.push({ threadId: String(m.threadId), turnId: String(m.turnId), output: String(m.output), status: String(m.status) });
-          await receiver?.onTurnCompleted(String(m.turnId), String(m.output), String(m.status)).catch(report);
-          break;
         case "turn_handoff": {
           const id = String(m.clientMessageId);
           handedOff.add(id);
@@ -209,7 +250,10 @@ async function runReceiverChild(): Promise<void> {
           break;
         }
         case "reply":
-          if (m.error !== undefined) pending.get(Number(m.id))?.reject(new Error(typeof m.error === "string" ? m.error : JSON.stringify(m.error)));
+          if (m.error !== undefined)
+            pending
+              .get(Number(m.id))
+              ?.reject(new Error(typeof m.error === "string" ? m.error : JSON.stringify(m.error)));
           else pending.get(Number(m.id))?.resolve(m.result as never);
           pending.delete(Number(m.id));
           break;
@@ -266,7 +310,14 @@ async function runProducerChild(): Promise<void> {
         const c = m as unknown as ProducerInit;
         const sanitize = makeSanitizer(c.secrets);
         const trace = (phase: string, data: Record<string, unknown> = {}) =>
-          appendTrace(c.tracePath, sanitize, { at: Date.now(), scenario: c.scenario, process: "producer", generation: c.generation, phase, ...data });
+          appendTrace(c.tracePath, sanitize, {
+            at: Date.now(),
+            scenario: c.scenario,
+            process: "producer",
+            generation: c.generation,
+            phase,
+            ...data,
+          });
         process.env.MCP_USER_TOKENS = `pilot:${c.token}`;
         const { createApp } = await import("../src/app.ts");
         app = createApp(
@@ -280,15 +331,12 @@ async function runProducerChild(): Promise<void> {
           {
             jobStoreDir: c.jobStoreDir,
             widgetHtmlPath: join(c.jobStoreDir, "no-widget.html"),
-            ...(c.eventsOn
+            taskEvents: c.eventsOn
               ? {
-                  taskEvents: {
-                    grants: [{ principal: "pilot", agent: "pilot-agent" }],
-                    replayStoreDir: c.replayStoreDir,
-                    onEmit: ({ eventId, taskId }) => trace("event_emitted", { eventId, taskId }),
-                  },
+                  replayStoreDir: c.replayStoreDir,
+                  onEmit: ({ eventId, taskId }) => trace("event_emitted", { eventId, taskId }),
                 }
-              : {}),
+              : false,
           },
         );
         const hub = app.taskEvents;
@@ -296,13 +344,17 @@ async function runProducerChild(): Promise<void> {
           const publish = hub.publish.bind(hub);
           // publish() is what core's live-only observer calls once the job is
           // completed, so entering it is the producer's task_completed.
-          hub.publish = async (principal, agent, taskId) => {
+          hub.publish = async (...args) => {
+            const taskId = args[2];
             trace("task_completed", { taskId });
             try {
-              await publish(principal, agent, taskId);
+              await publish(...args);
               send({ type: "published", taskId });
             } catch (err) {
-              trace("publish_failed", { taskId, error: err instanceof Error ? err.name : "unknown" });
+              trace("publish_failed", {
+                taskId,
+                error: err instanceof Error ? err.name : "unknown",
+              });
               send({ type: "publish_failed", taskId });
               throw err;
             }
@@ -326,7 +378,9 @@ async function runProducerChild(): Promise<void> {
         app?.pool.closeAll();
         process.exit(0);
       }
-    })().catch((err) => send({ type: "error", error: err instanceof Error ? err.name : "unknown" }));
+    })().catch((err) =>
+      send({ type: "error", error: err instanceof Error ? err.name : "unknown" }),
+    );
   });
   send({ type: "hello" });
 }
@@ -337,7 +391,13 @@ type Signal =
   | { kind: "trace"; child: string; phase: string; data: Record<string, unknown>; at: number }
   | { kind: "exit"; child: string; signal: string | null; code: number | null; at: number }
   | { kind: "turn_completed"; threadId: string; turnId: string; at: number }
-  | { kind: "producer"; generation: string; type: string; data: Record<string, unknown>; at: number };
+  | {
+      kind: "producer";
+      generation: string;
+      type: string;
+      data: Record<string, unknown>;
+      at: number;
+    };
 
 /** Event-driven waiting: a waiter resolves when a matching signal arrives (or already has). */
 class Signals {
@@ -372,7 +432,10 @@ class Signals {
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** What a restart at each crash point must end in, and whether the restart is redelivered the event. */
-const RESTART_EXPECT: Record<string, { state: string; turns: number; replay: boolean; reconciles: boolean }> = {
+const RESTART_EXPECT: Record<
+  string,
+  { state: string; turns: number; replay: boolean; reconciles: boolean }
+> = {
   before_inbox_commit: { state: "completed", turns: 1, replay: true, reconciles: false },
   after_inbox_commit: { state: "completed", turns: 1, replay: false, reconciles: false },
   after_claim: { state: "uncertain", turns: 0, replay: false, reconciles: true },
@@ -392,7 +455,8 @@ async function runPilot(): Promise<number> {
 
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const outDir =
-    process.env.PILOT_OUT_DIR ?? join("/tmp", `clawconnect-events-${LIVE ? "live" : "pilot"}-${stamp}`);
+    process.env.PILOT_OUT_DIR ??
+    join("/tmp", `clawconnect-events-${LIVE ? "live" : "pilot"}-${stamp}`);
   mkdirSync(outDir, { recursive: true });
   const tracePath = join(outDir, "trace.jsonl");
   const summaryPath = join(outDir, "summary.json");
@@ -407,18 +471,35 @@ async function runPilot(): Promise<number> {
    * Every redaction input, for the parent and the producer only (the producer
    * holds the gateway credential regardless). Receivers get `[token]`.
    */
-  const secrets = [token, realHome, pilotHome, process.env.CODEX_HOME_SOURCE, tmpdir(), hostname(), username].filter(
-    (s): s is string => Boolean(s),
-  );
+  const secrets = [
+    token,
+    realHome,
+    pilotHome,
+    process.env.CODEX_HOME_SOURCE,
+    tmpdir(),
+    hostname(),
+    username,
+  ].filter((s): s is string => Boolean(s));
   /** Values that must never reach a receiver child, checked on every receiver init before it is sent. */
   const parentOnly: Array<[string, string]> = [];
   /** Values whose appearance anywhere in the output is a leak, whatever their length. */
-  const leakProbes: Array<[string, string]> = [["token", token], ["operator home", realHome]];
+  const leakProbes: Array<[string, string]> = [
+    ["token", token],
+    ["operator home", realHome],
+  ];
   if (hostname().length >= 4) leakProbes.push(["hostname", hostname()]);
   if (live) {
     secrets.push(live.credential, live.url, live.deviceFile);
-    leakProbes.push(["gateway credential", live.credential], ["gateway url", live.url], ["device file path", live.deviceFile]);
-    parentOnly.push(["gateway credential", live.credential], ["gateway url", live.url], ["device file path", live.deviceFile]);
+    leakProbes.push(
+      ["gateway credential", live.credential],
+      ["gateway url", live.url],
+      ["device file path", live.deviceFile],
+    );
+    parentOnly.push(
+      ["gateway credential", live.credential],
+      ["gateway url", live.url],
+      ["device file path", live.deviceFile],
+    );
     const device = JSON.parse(readFileSync(live.deviceFile, "utf8")) as { deviceId?: string };
     if (device.deviceId) {
       secrets.push(device.deviceId);
@@ -428,12 +509,22 @@ async function runPilot(): Promise<number> {
   }
   const sanitize = makeSanitizer(secrets);
   const trace = (scenario: string, phase: string, data: Record<string, unknown> = {}) =>
-    appendTrace(tracePath, sanitize, { at: Date.now(), scenario, process: "parent", phase, ...data });
+    appendTrace(tracePath, sanitize, {
+      at: Date.now(),
+      scenario,
+      process: "parent",
+      phase,
+      ...data,
+    });
   /** Every upstream task prompt submitted so far (parent-only). */
   const upstreamPrompts: string[] = [];
   /** Receiver init payloads checked, and any parent-only value found in one (which is then never sent). */
   const receiverIpc = { checked: 0, leaks: [] as string[] };
-  const assertReceiverInit = (scenario: string, init: ReceiverInit, upstream: { url: string; password: string }) => {
+  const assertReceiverInit = (
+    scenario: string,
+    init: ReceiverInit,
+    upstream: { url: string; password: string },
+  ) => {
     const bytes = JSON.stringify(init);
     const probes: Array<[string, string]> = [
       ...parentOnly,
@@ -442,7 +533,11 @@ async function runPilot(): Promise<number> {
       ...upstreamPrompts.map((p): [string, string] => ["upstream prompt", p]),
     ];
     // A value too short to be distinctive (the fixture's "pw") could match by chance in random path bytes.
-    const found = [...new Set(probes.filter(([, v]) => v.length >= 4 && bytes.includes(v)).map(([label]) => label))];
+    const found = [
+      ...new Set(
+        probes.filter(([, v]) => v.length >= 4 && bytes.includes(v)).map(([label]) => label),
+      ),
+    ];
     receiverIpc.checked += 1;
     if (found.length === 0) return;
     receiverIpc.leaks.push(...found.map((l) => `${scenario}: ${l}`));
@@ -451,9 +546,20 @@ async function runPilot(): Promise<number> {
 
   const { startOpenClawFixture } = await import("./openclaw-fixture.ts");
   const liveMod = live ? await import("./openclaw-live.ts") : undefined;
-  const { ContinuationStore } = await import("./events-host.ts");
-  const { startMcpCaptureProxy, findViolations, countPolls, classifyHistoryReads, classifyHostWire } = await import("./zero-poll.ts");
-  const { createIsolatedCodexHome, CodexAppServer } = await import("./codex-app-server.ts");
+  const {
+    ContinuationStore,
+    CodexAppServer,
+    CodexHost,
+    createIsolatedCodexHome,
+    EVENT_BINDING_HEADER,
+  } = await import("@clawconnect/task-events-receiver");
+  const {
+    startMcpCaptureProxy,
+    findViolations,
+    countPolls,
+    classifyHistoryReads,
+    classifyHostWire,
+  } = await import("./zero-poll.ts");
   const { Client, StreamableHTTPClientTransport } = await import("@modelcontextprotocol/client");
   const { EventsClientExtension } = await import("@modelcontextprotocol/client/ext/events");
 
@@ -471,6 +577,7 @@ async function runPilot(): Promise<number> {
   const iso = createIsolatedCodexHome({
     model,
     reasoningEffort: "low",
+    authSource: process.env.CODEX_HOME_SOURCE,
     ...(process.env.PILOT_LOCAL_BASE_URL ? { baseUrl: process.env.PILOT_LOCAL_BASE_URL } : {}),
   });
   secrets.push(iso.home, iso.workdir);
@@ -480,111 +587,90 @@ async function runPilot(): Promise<number> {
   let qualified = !LIVE;
 
   try {
-    codex = new CodexAppServer(iso);
-    await codex.initialize();
+    codex = CodexAppServer.spawn(iso);
+    await codex.initialize({ clientName: "events-pilot" });
     const cx = codex;
 
     // ── The agent host: owns codex threads, counts every turn/start ─────────
     type TurnSource = "receiver" | "warmup" | "initial";
+    type TurnMeta = { scenario: string; source: TurnSource };
     /** The marker each scenario's continuation must produce. */
     const expectedOutput = new Map<string, string>();
-    const host = {
-      busy: new Map<string, boolean>(),
-      outputs: new Map<string, string>(),
-      turns: [] as Array<{
-        scenario: string;
-        threadId: string;
-        turnId: string;
-        source: TurnSource;
-        startedAt: number;
-        completedAt?: number;
-        output?: string;
-        status?: string;
-      }>,
-      attached: new Map<string, Set<ChildProcess>>(),
-      done(threadId: string) {
-        return this.turns
-          .filter((t) => t.threadId === threadId && t.completedAt !== undefined)
-          .map((t) => ({ threadId, turnId: t.turnId, output: t.output ?? "", status: t.status ?? "unknown" }));
-      },
-      async startTurn(scenario: string, threadId: string, text: string, source: TurnSource, clientMessageId?: string) {
-        if (this.busy.get(threadId)) throw new Error("thread busy");
-        this.busy.set(threadId, true);
-        // Attempted and accepted are separate facts: a turn/start that never
-        // answers is still counted on the wire (codex.wire) and traced here.
-        trace(scenario, "turn_start_attempted", { threadId, source });
-        try {
-          const res = await cx.request<{ turn: { id: string } }>(
-            "turn/start",
-            {
-              threadId,
-              input: [{ type: "text", text, text_elements: [] }],
-              effort: "low",
-              ...(clientMessageId ? { clientUserMessageId: clientMessageId } : {}),
-            },
-            120_000,
-            `turn|${scenario}|${source}`,
-          );
-          this.turns.push({ scenario, threadId, turnId: res.turn.id, source, startedAt: Date.now() });
-          trace(scenario, "turn_started", { threadId, turnId: res.turn.id, source });
-          return res.turn.id;
-        } catch (err) {
-          this.busy.set(threadId, false);
-          trace(scenario, "turn_start_failed", { threadId, source, error: (err as Error).name });
-          throw err;
-        }
-      },
-    };
-
-    cx.onNotification((n) => {
-      if (n.method === "item/completed") {
-        const item = n.params.item as { type?: string; text?: string } | undefined;
-        if (item?.type === "agentMessage" && typeof item.text === "string") {
-          host.outputs.set(String(n.params.turnId), item.text.trim());
-        }
-      }
-      if (n.method === "turn/completed") {
-        const threadId = String(n.params.threadId);
-        const completed = n.params.turn as { id: string; status?: string };
-        const turnId = String(completed.id);
-        const status = String(completed.status ?? "unknown");
-        const turn = host.turns.find((t) => t.turnId === turnId);
-        const output = host.outputs.get(turnId) ?? "";
+    /** Receiver children attached to each thread, told of its turn ends and idleness. */
+    const attached = new Map<string, Set<ChildProcess>>();
+    const codexHost = new CodexHost<TurnMeta>(cx, {
+      // Attempted and accepted are separate facts: a turn/start that never
+      // answers is still counted on the wire (codex.wire) and traced here.
+      onTurnAttempted: (threadId, meta) =>
+        trace(meta.scenario, "turn_start_attempted", { threadId, source: meta.source }),
+      onTurnStarted: (turn) =>
+        trace(turn.meta.scenario, "turn_started", {
+          threadId: turn.threadId,
+          turnId: turn.turnId,
+          source: turn.meta.source,
+        }),
+      onTurnStartFailed: (threadId, meta, err) =>
+        trace(meta.scenario, "turn_start_failed", {
+          threadId,
+          source: meta.source,
+          error: err.name,
+        }),
+      onTurnCompleted: (turn, { threadId, turnId, output, status }) => {
         if (turn) {
-          turn.completedAt = Date.now();
-          turn.output = output;
-          turn.status = status;
-          const expected = turn.source === "receiver" ? expectedOutput.get(turn.scenario) : undefined;
-          trace(turn.scenario, "assistant_output", {
+          const expected =
+            turn.meta.source === "receiver" ? expectedOutput.get(turn.meta.scenario) : undefined;
+          trace(turn.meta.scenario, "assistant_output", {
             threadId,
             turnId,
-            source: turn.source,
+            source: turn.meta.source,
             observed: output,
             ...(expected ? { expected, matches: output === expected } : {}),
           });
-          trace(turn.scenario, "turn_completed", { threadId, turnId, source: turn.source, status });
+          trace(turn.meta.scenario, "turn_completed", {
+            threadId,
+            turnId,
+            source: turn.meta.source,
+            status,
+          });
         }
-        host.busy.set(threadId, false);
         signals.emit({ kind: "turn_completed", threadId, turnId, at: Date.now() });
-        for (const child of host.attached.get(threadId) ?? []) {
+        for (const child of attached.get(threadId) ?? []) {
           if (!child.connected) continue;
           child.send({ type: "turn_completed", threadId, turnId, output, status });
-          child.send({ type: "idle", threadId, idle: true });
+          // A stale completion for an earlier turn leaves a running turn's thread busy.
+          child.send({ type: "idle", threadId, idle: codexHost.isIdle(threadId) });
         }
-      }
+      },
     });
+    const host = {
+      busy: codexHost.busy,
+      attached,
+      /** Every turn this host started, flattened with the scenario and source it was started for. */
+      get turns() {
+        return codexHost.turns.map((t) => ({
+          ...t,
+          scenario: t.meta.scenario,
+          source: t.meta.source,
+        }));
+      },
+      done: (threadId: string) => codexHost.completedTurns(threadId),
+      startTurn: (
+        scenario: string,
+        threadId: string,
+        text: string,
+        source: TurnSource,
+        clientMessageId?: string,
+      ) =>
+        codexHost.start(threadId, text, {
+          meta: { scenario, source },
+          tag: `turn|${scenario}|${source}`,
+          ...(clientMessageId ? { clientMessageId } : {}),
+        }),
+    };
 
     // Persisted threads: the host's own durable history is what a restarted
     // receiver reconciles against.
-    const newThread = async () =>
-      (
-        await cx.request<{ thread: { id: string } }>("thread/start", {
-          cwd: iso.workdir,
-          approvalPolicy: "never",
-          sandbox: "read-only",
-          ephemeral: false,
-        })
-      ).thread.id;
+    const newThread = () => codexHost.newThread({ cwd: iso.workdir, ephemeral: false });
 
     // ── The gateway boundary: fixture or real gateway behind the proxy ─────
     async function startUpstream() {
@@ -592,7 +678,10 @@ async function runPilot(): Promise<number> {
         const proxy = await liveMod!.startGatewayProxy(live.url, {
           holdFinals: true,
           onFinal: (run) =>
-            trace(current, "gateway_final", { upstreamRun: run.runTag, held: run.heldAt !== undefined }),
+            trace(current, "gateway_final", {
+              upstreamRun: run.runTag,
+              held: run.heldAt !== undefined,
+            }),
         });
         type Run = Awaited<ReturnType<typeof proxy.nextRun>>;
         return {
@@ -611,7 +700,9 @@ async function runPilot(): Promise<number> {
           release: (run: Run) => proxy.release(run),
           /** Live finals arrive when the agent is done; release() lets them straight through. */
           releaseNow: (run: Run) => proxy.release(run),
-          planInstant: undefined as undefined | ((kind: "final-before-ack" | "final-after-ack") => void),
+          planInstant: undefined as
+            | undefined
+            | ((kind: "final-before-ack" | "final-after-ack") => void),
           evidence: () => ({
             generations: proxy.generations.length,
             generationMethods: proxy.generations.map((g) => g.methods),
@@ -659,7 +750,12 @@ async function runPilot(): Promise<number> {
     let counterSeq = 0;
     async function startProducer(
       scenario: string,
-      o: { eventsOn: boolean; jobStoreDir: string; replayStoreDir: string; upstream: Awaited<ReturnType<typeof startUpstream>> },
+      o: {
+        eventsOn: boolean;
+        jobStoreDir: string;
+        replayStoreDir: string;
+        upstream: Awaited<ReturnType<typeof startUpstream>>;
+      },
     ) {
       const generation = randomBytes(6).toString("hex");
       const child = fork(SELF, ["--producer"], {
@@ -669,7 +765,9 @@ async function runPilot(): Promise<number> {
         stdio: ["ignore", "ignore", "pipe", "ipc"],
       });
       liveChildren.add(child);
-      child.on("error", (err) => trace(scenario, "producer_ipc_error", { generation, error: err.name }));
+      child.on("error", (err) =>
+        trace(scenario, "producer_ipc_error", { generation, error: err.name }),
+      );
       const stderr: string[] = [];
       child.stderr?.on("data", (b: Buffer) => {
         stderr.push(b.toString());
@@ -678,15 +776,26 @@ async function runPilot(): Promise<number> {
       child.on("exit", (code, sig) => {
         liveChildren.delete(child);
         trace(scenario, "producer_exit", { generation, code, signal: sig });
-        signals.emit({ kind: "producer", generation, type: "exit", data: { code, signal: sig }, at: Date.now() });
+        signals.emit({
+          kind: "producer",
+          generation,
+          type: "exit",
+          data: { code, signal: sig },
+          at: Date.now(),
+        });
       });
       child.on("message", (raw) => {
         const m = raw as Record<string, unknown> & { type: string };
         signals.emit({ kind: "producer", generation, type: m.type, data: m, at: Date.now() });
       });
-      const wait = (type: string, pred: (d: Record<string, unknown>) => boolean = () => true, ms?: number) =>
+      const wait = (
+        type: string,
+        pred: (d: Record<string, unknown>) => boolean = () => true,
+        ms?: number,
+      ) =>
         signals.wait(
-          (s) => s.kind === "producer" && s.generation === generation && s.type === type && pred(s.data),
+          (s) =>
+            s.kind === "producer" && s.generation === generation && s.type === type && pred(s.data),
           `producer ${generation} ${type}`,
           ms,
         ) as Promise<Extract<Signal, { kind: "producer" }>>;
@@ -702,7 +811,11 @@ async function runPilot(): Promise<number> {
         eventsOn: o.eventsOn,
         jobStoreDir: o.jobStoreDir,
         replayStoreDir: o.replayStoreDir,
-        agent: { url: o.upstream.url, password: o.upstream.password, openclawAgentId: o.upstream.agentId },
+        agent: {
+          url: o.upstream.url,
+          password: o.upstream.password,
+          openclawAgentId: o.upstream.agentId,
+        },
       };
       child.send(init);
       const listening = await wait("listening", undefined, 60_000);
@@ -722,7 +835,8 @@ async function runPilot(): Promise<number> {
           const reply = await wait("counters", (d) => d.id === id, 30_000);
           return reply.data as unknown as ProducerCounters;
         },
-        published: (taskId: string, ms?: number) => wait("published", (d) => d.taskId === taskId, ms),
+        published: (taskId: string, ms?: number) =>
+          wait("published", (d) => d.taskId === taskId, ms),
         /** A crash, not a shutdown: nothing gets the chance to flush. Counters are read just before. */
         async kill() {
           if (!child.connected) return;
@@ -748,7 +862,9 @@ async function runPilot(): Promise<number> {
       const jobStoreDir = mkdtempSync(join(pilotHome, "jobs-"));
       const replayStoreDir = mkdtempSync(join(pilotHome, "replay-"));
       const producers: Producer[] = [];
-      producers.push(await startProducer(scenario, { eventsOn, jobStoreDir, replayStoreDir, upstream }));
+      producers.push(
+        await startProducer(scenario, { eventsOn, jobStoreDir, replayStoreDir, upstream }),
+      );
       const proxy = await startMcpCaptureProxy(producers[0]!.port);
       const url = `http://127.0.0.1:${proxy.port}/mcp?agent=pilot-agent`;
       const clients: Array<InstanceType<typeof Client>> = [];
@@ -758,9 +874,10 @@ async function runPilot(): Promise<number> {
         for (const p of producers) await p.stop();
         await upstream.close();
       };
-      // A submitter on an events stack declares the Events extension, which
-      // (with the single-agent scope) is what makes its run_task live-only.
-      const submitter = async () => {
+      // A submitter on an events stack declares the Events extension and
+      // carries the workflow's binding: with the single-agent scope and a
+      // confirmed stream on that binding, that is what makes run_task live-only.
+      const submitter = async (binding?: string) => {
         const client = new Client(
           { name: "pilot-submitter", version: "0.0.0" },
           {
@@ -771,11 +888,71 @@ async function runPilot(): Promise<number> {
         );
         await client.connect(
           new StreamableHTTPClientTransport(new URL(url), {
-            requestInit: { headers: { Authorization: `Bearer ${token}` } },
+            requestInit: {
+              headers: {
+                Authorization: `Bearer ${token}`,
+                ...(binding ? { [EVENT_BINDING_HEADER]: binding } : {}),
+              },
+            },
           }),
         );
         clients.push(client);
         return client;
+      };
+      /** A bare push listener for a binding, for a scenario with no receiver to vouch for its stream. */
+      const listen = async (binding: string) => {
+        const events = new EventsClientExtension();
+        const client = new Client(
+          { name: "pilot-listener", version: "0.0.0" },
+          {
+            capabilities: {},
+            versionNegotiation: { mode: { pin: "2026-07-28" } },
+            extensions: [events],
+          },
+        );
+        const transport = new StreamableHTTPClientTransport(new URL(url), {
+          requestInit: {
+            headers: { Authorization: `Bearer ${token}`, [EVENT_BINDING_HEADER]: binding },
+          },
+        });
+        let markActive!: () => void;
+        const active = new Promise<void>((resolve) => {
+          markActive = resolve;
+        });
+        await client.connect(transport);
+        const upstreamOnMessage = transport.onmessage;
+        transport.onmessage = (message) => {
+          if (
+            message &&
+            typeof message === "object" &&
+            "method" in message &&
+            message.method === "notifications/events/active"
+          ) {
+            markActive();
+          }
+          upstreamOnMessage?.(message);
+        };
+        clients.push(client);
+        await events.subscribe({
+          name: "task.completed",
+          arguments: { agent: "pilot-agent" },
+          delivery: "push",
+          cursor: null,
+        });
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            active,
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(
+                () => reject(new Error("pilot listener did not receive notifications/events/active")),
+                15_000,
+              );
+            }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
       };
       return {
         upstream,
@@ -786,7 +963,12 @@ async function runPilot(): Promise<number> {
         /** SIGKILLs the current producer and starts a fresh one on the same stores, behind the same proxy. */
         async restartProducer() {
           await producers.at(-1)!.kill();
-          const next = await startProducer(scenario, { eventsOn, jobStoreDir, replayStoreDir, upstream });
+          const next = await startProducer(scenario, {
+            eventsOn,
+            jobStoreDir,
+            replayStoreDir,
+            upstream,
+          });
           producers.push(next);
           proxy.setTarget(next.port);
           return next;
@@ -795,6 +977,7 @@ async function runPilot(): Promise<number> {
         url,
         close,
         submitter,
+        listen,
       };
     }
     type Stack = Awaited<ReturnType<typeof startStack>>;
@@ -804,12 +987,22 @@ async function runPilot(): Promise<number> {
       LIVE
         ? `Reply with exactly PILOT-ECHO-${randomBytes(4).toString("hex")} and nothing else. Do not call any tools and do not send any messages.`
         : "pilot task";
-    const runTask = async (stack: Stack) => {
-      const client = await stack.submitter();
+    /**
+     * Submits the scenario's task. With a continuation, the submission is
+     * marked durably before the request leaves and carries that
+     * continuation's binding, exactly as a receiver's own submitTask() does.
+     */
+    const runTask = async (stack: Stack, ctx?: Ctx) => {
+      const binding = ctx ? ctx.store.subscription(ctx.key)!.binding : undefined;
+      const client = await stack.submitter(binding);
       const task = taskText();
       secrets.push(task);
       upstreamPrompts.push(task);
-      const res = await client.callTool({ name: "run_task", arguments: { task, agent: "pilot-agent" } });
+      if (ctx) ctx.store.beginSubmission(ctx.key, "pilot-submitter");
+      const res = await client.callTool({
+        name: "run_task",
+        arguments: { task, agent: "pilot-agent" },
+      });
       const taskId = (res.structuredContent as { taskId?: string } | undefined)?.taskId;
       if (!taskId) throw new Error("run_task returned no taskId");
       trace(current, "task_submitted", { taskId });
@@ -822,7 +1015,14 @@ async function runPilot(): Promise<number> {
     async function startChild(
       scenario: string,
       name: string,
-      o: { stack: Stack; dbPath: string; threadId: string; key: string; receiverId: string; crashAt?: string },
+      o: {
+        stack: Stack;
+        dbPath: string;
+        threadId: string;
+        key: string;
+        receiverId: string;
+        crashAt?: string;
+      },
     ) {
       const key = `${scenario}/${name}`;
       const child = fork(SELF, ["--receiver"], {
@@ -831,7 +1031,9 @@ async function runPilot(): Promise<number> {
         stdio: ["ignore", "ignore", "pipe", "ipc"],
       });
       liveChildren.add(child);
-      child.on("error", (err) => trace(scenario, "child_ipc_error", { child: name, error: err.name }));
+      child.on("error", (err) =>
+        trace(scenario, "child_ipc_error", { child: name, error: err.name }),
+      );
       const stderr: string[] = [];
       child.stderr?.on("data", (b: Buffer) => stderr.push(b.toString()));
       let attached = host.attached.get(o.threadId);
@@ -844,23 +1046,49 @@ async function runPilot(): Promise<number> {
         signals.emit({ kind: "exit", child: key, code, signal, at: Date.now() });
       });
       const reply = (id: unknown, result: unknown, error?: string) =>
-        child.connected && child.send({ type: "reply", id, ...(error !== undefined ? { error } : { result }) });
+        child.connected &&
+        child.send({ type: "reply", id, ...(error !== undefined ? { error } : { result }) });
       child.on("message", (raw) => {
         const m = raw as Record<string, unknown> & { type: string };
         if (m.type === "trace") {
-          signals.emit({ kind: "trace", child: key, phase: String(m.phase), data: m.data as Record<string, unknown>, at: Date.now() });
+          signals.emit({
+            kind: "trace",
+            child: key,
+            phase: String(m.phase),
+            data: m.data as Record<string, unknown>,
+            at: Date.now(),
+          });
         } else if (m.type === "ready" || m.type === "hello") {
-          signals.emit({ kind: "trace", child: key, phase: `__${m.type}`, data: {}, at: Date.now() });
+          signals.emit({
+            kind: "trace",
+            child: key,
+            phase: `__${m.type}`,
+            data: {},
+            at: Date.now(),
+          });
         } else if (m.type === "ack") {
-          signals.emit({ kind: "trace", child: key, phase: `__ack${String(m.id)}`, data: {}, at: Date.now() });
+          signals.emit({
+            kind: "trace",
+            child: key,
+            phase: `__ack${String(m.id)}`,
+            data: {},
+            at: Date.now(),
+          });
         } else if (m.type === "error") {
           trace(scenario, "child_error", { child: name, error: String(m.error) });
         } else if (m.type === "start_turn") {
           // Acknowledge receipt at once: from here the RPC is the host's,
           // whatever happens to the receiver that asked for it.
-          if (child.connected) child.send({ type: "turn_handoff", clientMessageId: m.clientMessageId });
+          if (child.connected)
+            child.send({ type: "turn_handoff", clientMessageId: m.clientMessageId });
           host
-            .startTurn(scenario, String(m.threadId), String(m.text), "receiver", String(m.clientMessageId))
+            .startTurn(
+              scenario,
+              String(m.threadId),
+              String(m.text),
+              "receiver",
+              String(m.clientMessageId),
+            )
             .then((turnId) => reply(m.id, { turnId }))
             .catch((err: Error) => reply(m.id, undefined, err.name));
         } else if (m.type === "read_history") {
@@ -873,7 +1101,11 @@ async function runPilot(): Promise<number> {
             .catch((err: Error) => reply(m.id, undefined, err.name));
         }
       });
-      await signals.wait((s) => s.kind === "trace" && s.child === key && s.phase === "__hello", `${key} hello`, 30_000);
+      await signals.wait(
+        (s) => s.kind === "trace" && s.child === key && s.phase === "__hello",
+        `${key} hello`,
+        30_000,
+      );
       const init: ReceiverInit = {
         type: "init",
         name,
@@ -891,15 +1123,27 @@ async function runPilot(): Promise<number> {
       };
       assertReceiverInit(scenario, init, o.stack.upstream);
       child.send(init);
-      await signals.wait((s) => s.kind === "trace" && s.child === key && s.phase === "__ready", `${key} ready`, 300_000);
+      await signals.wait(
+        (s) => s.kind === "trace" && s.child === key && s.phase === "__ready",
+        `${key} ready`,
+        300_000,
+      );
       const command = async (type: string) => {
         const id = ++ackSeq;
         child.send({ type, id });
-        await signals.wait((s) => s.kind === "trace" && s.child === key && s.phase === `__ack${id}`, `${key} ${type}`, 30_000);
+        await signals.wait(
+          (s) => s.kind === "trace" && s.child === key && s.phase === `__ack${id}`,
+          `${key} ${type}`,
+          30_000,
+        );
       };
       const stop = async () => {
         if (!child.connected) return;
-        const exited = signals.wait((s) => s.kind === "exit" && s.child === key, `${key} exit`, 10_000);
+        const exited = signals.wait(
+          (s) => s.kind === "exit" && s.child === key,
+          `${key} exit`,
+          10_000,
+        );
         child.send({ type: "stop" });
         await exited.catch(() => child.kill("SIGKILL"));
       };
@@ -911,7 +1155,9 @@ async function runPilot(): Promise<number> {
     let current = "";
     const scoped = (child: string) => `${current}/${child}`;
     const tracesOf = (child: string, phase: string) =>
-      signals.history.filter((s) => s.kind === "trace" && s.child === scoped(child) && s.phase === phase);
+      signals.history.filter(
+        (s) => s.kind === "trace" && s.child === scoped(child) && s.phase === phase,
+      );
     const waitTrace = (child: string, phase: string, ms?: number) =>
       signals.wait(
         (s) => s.kind === "trace" && s.child === scoped(child) && s.phase === phase,
@@ -927,7 +1173,6 @@ async function runPilot(): Promise<number> {
       dbPath: string;
       threadId: string;
       key: string;
-      nonce: string;
       children: Child[];
       checks: Record<string, boolean>;
       notes: string[];
@@ -953,15 +1198,25 @@ async function runPilot(): Promise<number> {
         withThread?: boolean;
         evidence?: { mcp: string[]; gateway: string[] };
         fixtureOnly?: boolean;
+        /** One-shot get_task reconciliation reads the scenario may make (see zero-poll.ts). */
+        reconcileReads?: number;
       } = {},
     ) {
       if (only && !only.includes(name) && !(LIVE && name === "live_qualification")) return;
       if (opts.fixtureOnly && LIVE) {
-        results.push({ scenario: name, skipped: "fixture-only: a real gateway cannot be made to answer out of order", pass: true });
+        results.push({
+          scenario: name,
+          skipped: "fixture-only: a real gateway cannot be made to answer out of order",
+          pass: true,
+        });
         return;
       }
       if (!qualified && name !== "live_qualification") {
-        results.push({ scenario: name, skipped: "live protocol qualification did not pass", pass: false });
+        results.push({
+          scenario: name,
+          skipped: "live protocol qualification did not pass",
+          pass: false,
+        });
         return;
       }
       current = name;
@@ -975,8 +1230,8 @@ async function runPilot(): Promise<number> {
       const store = new ContinuationStore(dbPath);
       const threadId = opts.withThread === false ? "none" : await newThread();
       const key = `sub-${randomUUID().slice(0, 8)}`;
-      const sub = store.registerContinuation({ key, agent: "pilot-agent", threadId });
-      expectedOutput.set(name, `CONTINUED-${sub.nonce}`);
+      store.registerContinuation({ key, agent: "pilot-agent", threadId });
+      expectedOutput.set(name, `CONTINUED-${key}`);
       const ctx: Ctx = {
         name,
         stack,
@@ -984,7 +1239,6 @@ async function runPilot(): Promise<number> {
         dbPath,
         threadId,
         key,
-        nonce: sub.nonce,
         children: [],
         checks: {},
         notes: [],
@@ -998,11 +1252,15 @@ async function runPilot(): Promise<number> {
         trace(name, "scenario_error", { error });
       }
       for (const c of ctx.children) await c.stop().catch(() => {});
-      const receiverTurns = host.turns.filter((t) => t.scenario === name && t.source === "receiver");
+      const receiverTurns = host.turns.filter(
+        (t) => t.scenario === name && t.source === "receiver",
+      );
       // The complete interval, untagged requests included: attribution happens inside the judge.
       const wire = cx.wire.slice(wireStart);
       const hostWire = classifyHostWire(wire, name);
-      const counters = await Promise.all(stack.producers.map((p) => p.counters().catch(() => undefined)));
+      const counters = await Promise.all(
+        stack.producers.map((p) => p.counters().catch(() => undefined)),
+      );
       const hostCapture = {
         turnStarts: receiverTurns.length,
         turnCompletions: receiverTurns.filter((t) => t.completedAt !== undefined).length,
@@ -1015,9 +1273,13 @@ async function runPilot(): Promise<number> {
       const captures = {
         mcp: stack.proxy.calls,
         gateway: stack.upstream.rpcs,
-        core: sumCounts(counters.map((c) => c?.core as unknown as Record<string, number> | undefined)),
+        core: sumCounts(
+          counters.map((c) => c?.core as unknown as Record<string, number> | undefined),
+        ),
         host: hostCapture,
         ...(opts.evidence ? { evidence: opts.evidence } : {}),
+        reconcileReads: opts.reconcileReads ?? 0,
+        ...(opts.reconcileReads ? { reconcileTaskIds: ctx.taskId ? [ctx.taskId] : [] } : {}),
       };
       const violations = findViolations(captures);
       const dispatches = store.dispatches();
@@ -1032,7 +1294,10 @@ async function runPilot(): Promise<number> {
         dispatchStates: dispatches.map((d) => d.state),
         dispatchReasons: dispatches.map((d) => d.reason),
         outputs: receiverTurns.map((t) => t.output ?? null),
-        outputsMatchNonce: receiverTurns.every((t) => t.output === `CONTINUED-${ctx.nonce}`),
+        outputsMatchKey: receiverTurns.every((t) => t.output === `CONTINUED-${ctx.key}`),
+        reconciliations: store
+          .reconciliations(key)
+          .map((r) => `${r.outcome}${r.detail ? `:${r.detail}` : ""}`),
         inboxRows: store.inbox(key).length,
         gaps: store.subscription(key)?.gaps ?? 0,
         reconciliation: classifyHistoryReads(hostCapture),
@@ -1041,7 +1306,9 @@ async function runPilot(): Promise<number> {
           mcpMethods: countBy(stack.proxy.calls.map((c) => c.tool ?? c.method)),
           gatewayMethods: countBy(stack.upstream.rpcs.map((r) => r.method)),
           coreCounters: captures.core,
-          hostWire: countBy(wire.map((w) => `${w.method}${w.tag ? ` (${w.tag.split("|")[0]})` : ""}`)),
+          hostWire: countBy(
+            wire.map((w) => `${w.method}${w.tag ? ` (${w.tag.split("|")[0]})` : ""}`),
+          ),
           upstream: stack.upstream.evidence(),
         },
         published: counters.reduce((n, c) => n + (c?.events?.published ?? 0), 0),
@@ -1059,22 +1326,40 @@ async function runPilot(): Promise<number> {
         // Hard gates on the continuation itself, not just on the dispatch row.
         result.checks.turnCountExact = receiverTurns.length === expectedWakes;
         result.checks.turnStartAttemptsExact = hostCapture.turnStartAttempts === expectedWakes;
-        result.checks.outputsMatchNonce = result.outputsMatchNonce;
-        result.checks.turnsCompletedSuccessfully = receiverTurns.every((t) => t.status === "completed");
-        result.checks.continuationOnScenarioThread = receiverTurns.every((t) => t.threadId === threadId);
+        result.checks.outputsMatchKey = result.outputsMatchKey;
+        result.checks.turnsCompletedSuccessfully = receiverTurns.every(
+          (t) => t.status === "completed",
+        );
+        result.checks.continuationOnScenarioThread = receiverTurns.every(
+          (t) => t.threadId === threadId,
+        );
         const turnIds = new Set(receiverTurns.map((t) => t.turnId));
         result.checks.dispatchCorrelates = dispatches.every(
-          (d) => d.taskId === ctx.taskId && d.threadId === threadId && (d.turnId === null || turnIds.has(d.turnId)),
+          (d) =>
+            d.taskId === ctx.taskId &&
+            d.threadId === threadId &&
+            (d.turnId === null || turnIds.has(d.turnId)),
         );
         const received = scenarioTrace(name).filter((r) => r.phase === "event_received");
-        result.checks.eventsNameTheTask = received.length > 0 && received.every((r) => r.taskId === ctx.taskId);
+        result.checks.eventsNameTheTask =
+          received.length > 0 && received.every((r) => r.taskId === ctx.taskId);
         if (ctx.initialTurnId) Object.assign(result.checks, strictOrder(ctx, receiverTurns));
       }
       if (LIVE) {
-        const ev = stack.upstream.evidence() as { anomalies?: string[]; runs?: Array<{ ackOk: boolean | null; final: { hasText: boolean; runMatches: boolean; sessionMatches: boolean } | null }> };
+        const ev = stack.upstream.evidence() as {
+          anomalies?: string[];
+          runs?: Array<{
+            ackOk: boolean | null;
+            final: { hasText: boolean; runMatches: boolean; sessionMatches: boolean } | null;
+          }>;
+        };
         result.checks.liveProxyNoAnomalies = (ev.anomalies ?? []).length === 0;
         result.checks.liveRunsAckedWithAuthenticFinal = (ev.runs ?? []).every(
-          (r) => r.ackOk === true && r.final?.hasText === true && r.final.runMatches && r.final.sessionMatches,
+          (r) =>
+            r.ackOk === true &&
+            r.final?.hasText === true &&
+            r.final.runMatches &&
+            r.final.sessionMatches,
         );
       }
       if (name === "negative_control/ordinary_polling") {
@@ -1093,7 +1378,7 @@ async function runPilot(): Promise<number> {
     const bindAndNotify = async (ctx: Ctx, taskId: string) => {
       ctx.store.bindTask(ctx.key, taskId);
       ctx.taskId = taskId;
-      trace(ctx.name, "task_bound", { taskId, threadId: ctx.threadId, expectedNonce: ctx.nonce });
+      trace(ctx.name, "task_bound", { taskId, threadId: ctx.threadId });
       for (const c of ctx.children) if (c.child.connected) await c.command("task_bound");
     };
 
@@ -1107,11 +1392,19 @@ async function runPilot(): Promise<number> {
       for (const c of ctx.children) {
         if (c.child.connected) c.child.send({ type: "idle", threadId: ctx.threadId, idle: false });
       }
-      const turnId = await host.startTurn(ctx.name, ctx.threadId, "Reply with only the word READY.", "initial");
+      const turnId = await host.startTurn(
+        ctx.name,
+        ctx.threadId,
+        "Reply with only the word READY.",
+        "initial",
+      );
       ctx.initialTurnId = turnId;
       return {
         idle: async () => {
-          await signals.wait((s) => s.kind === "turn_completed" && s.turnId === turnId, "initial turn");
+          await signals.wait(
+            (s) => s.kind === "turn_completed" && s.turnId === turnId,
+            "initial turn",
+          );
           const turn = host.turns.find((t) => t.turnId === turnId)!;
           ctx.checks.initialTurnCompleted = turn.status === "completed";
           ctx.checks.initialTurnOnScenarioThread = turn.threadId === ctx.threadId;
@@ -1120,7 +1413,12 @@ async function runPilot(): Promise<number> {
       };
     };
 
-    type TraceRow = Record<string, unknown> & { index: number; scenario: string; phase: string; process: string };
+    type TraceRow = Record<string, unknown> & {
+      index: number;
+      scenario: string;
+      phase: string;
+      process: string;
+    };
     const scenarioTrace = (name: string): TraceRow[] =>
       readFileSync(tracePath, "utf8")
         .split("\n")
@@ -1133,38 +1431,86 @@ async function runPilot(): Promise<number> {
      * nothing else: each step's first record comes strictly after the one
      * before it, in the one file every process appends to.
      */
-    function strictOrder(ctx: Ctx, receiverTurns: Array<{ turnId: string }>): Record<string, boolean> {
+    function strictOrder(
+      ctx: Ctx,
+      receiverTurns: Array<{ turnId: string }>,
+    ): Record<string, boolean> {
       const rows = scenarioTrace(ctx.name);
-      const from = (proc: string, phase: string, pred: (r: Record<string, unknown>) => boolean = () => true) =>
-        rows.find((r) => r.process === proc && r.phase === phase && pred(r));
+      const from = (
+        proc: string,
+        phase: string,
+        pred: (r: Record<string, unknown>) => boolean = () => true,
+      ) => rows.find((r) => r.process === proc && r.phase === phase && pred(r));
       const any = (phase: string, pred: (r: Record<string, unknown>) => boolean = () => true) =>
         rows.find((r) => r.phase === phase && pred(r));
       const cont = receiverTurns[0]?.turnId;
       const byTask = (r: Record<string, unknown>) => r.taskId === ctx.taskId;
       const steps: Array<[string, { index: number } | undefined]> = [
-        ["initial turn_completed", from("parent", "turn_completed", (r) => r.turnId === ctx.initialTurnId && r.status === "completed")],
-        ["agent_idle", from("parent", "agent_idle", (r) => r.turnId === ctx.initialTurnId && r.threadId === ctx.threadId)],
+        [
+          "initial turn_completed",
+          from(
+            "parent",
+            "turn_completed",
+            (r) => r.turnId === ctx.initialTurnId && r.status === "completed",
+          ),
+        ],
+        [
+          "agent_idle",
+          from(
+            "parent",
+            "agent_idle",
+            (r) => r.turnId === ctx.initialTurnId && r.threadId === ctx.threadId,
+          ),
+        ],
         ["gateway_final", from("parent", "gateway_final")],
         ["task_completed", from("producer", "task_completed", byTask)],
         ["event_emitted", from("producer", "event_emitted", byTask)],
-        ["event_received", any("event_received", byTask)],
-        ["inbox_committed", any("inbox_committed", byTask)],
-        ["dispatch_claimed", any("dispatch_claimed", (r) => byTask(r) && r.threadId === ctx.threadId)],
-        ["turn_started", from("parent", "turn_started", (r) => r.turnId === cont && r.threadId === ctx.threadId && r.source === "receiver")],
-        ["assistant_output", from("parent", "assistant_output", (r) => r.turnId === cont && r.matches === true)],
-        ["turn_completed", from("parent", "turn_completed", (r) => r.turnId === cont && r.status === "completed")],
+        ...(ctx.store.dispatches(ctx.threadId)[0]?.source === "snapshot"
+          ? []
+          : ([
+              ["event_received", any("event_received", byTask)],
+              ["inbox_committed", any("inbox_committed", byTask)],
+            ] as Array<[string, TraceRow | undefined]>)),
+        [
+          "dispatch_claimed",
+          any("dispatch_claimed", (r) => byTask(r) && r.threadId === ctx.threadId),
+        ],
+        [
+          "turn_started",
+          from(
+            "parent",
+            "turn_started",
+            (r) => r.turnId === cont && r.threadId === ctx.threadId && r.source === "receiver",
+          ),
+        ],
+        [
+          "assistant_output",
+          from("parent", "assistant_output", (r) => r.turnId === cont && r.matches === true),
+        ],
+        [
+          "turn_completed",
+          from("parent", "turn_completed", (r) => r.turnId === cont && r.status === "completed"),
+        ],
       ];
       const missing = steps.filter(([, row]) => row === undefined).map(([label]) => label);
       const ordered = steps.every(
-        ([, row], i) => i === 0 || (row !== undefined && steps[i - 1]![1] !== undefined && row.index > steps[i - 1]![1]!.index),
+        ([, row], i) =>
+          i === 0 ||
+          (row !== undefined &&
+            steps[i - 1]![1] !== undefined &&
+            row.index > steps[i - 1]![1]!.index),
       );
       if (missing.length) ctx.notes.push(`strict order: missing ${missing.join(", ")}`);
-      else if (!ordered) ctx.notes.push(`strict order violated: ${steps.map(([l, r]) => `${l}@${r!.index}`).join(" < ")}`);
+      else if (!ordered)
+        ctx.notes.push(
+          `strict order violated: ${steps.map(([l, r]) => `${l}@${r!.index}`).join(" < ")}`,
+        );
       return {
         strictOrderComplete: missing.length === 0,
         strictOrder: missing.length === 0 && ordered,
         sameThreadInitialAndContinuation:
-          from("parent", "turn_started", (r) => r.turnId === ctx.initialTurnId)?.threadId === ctx.threadId &&
+          from("parent", "turn_started", (r) => r.turnId === ctx.initialTurnId)?.threadId ===
+            ctx.threadId &&
           from("parent", "turn_started", (r) => r.turnId === cont)?.threadId === ctx.threadId,
       };
     }
@@ -1190,9 +1536,14 @@ async function runPilot(): Promise<number> {
     };
     /** Every receiver turn of the scenario has finished on the host (nothing is left in flight). */
     const receiverTurnsSettled = async (ctx: Ctx) => {
-      for (const t of host.turns.filter((x) => x.scenario === ctx.name && x.source === "receiver")) {
+      for (const t of host.turns.filter(
+        (x) => x.scenario === ctx.name && x.source === "receiver",
+      )) {
         if (t.completedAt === undefined) {
-          await signals.wait((s) => s.kind === "turn_completed" && s.turnId === t.turnId, "receiver turn settles");
+          await signals.wait(
+            (s) => s.kind === "turn_completed" && s.turnId === t.turnId,
+            "receiver turn settles",
+          );
         }
       }
     };
@@ -1207,14 +1558,19 @@ async function runPilot(): Promise<number> {
         "live_qualification",
         0,
         async (ctx) => {
+          await ctx.stack.listen(ctx.store.subscription(ctx.key)!.binding);
           const runPromise = ctx.stack.upstream.nextRun();
-          const taskId = await runTask(ctx.stack);
+          const taskId = await runTask(ctx.stack, ctx);
+          ctx.store.bindTask(ctx.key, taskId);
           ctx.taskId = taskId;
           await ctx.stack.upstream.releaseNow((await runPromise) as never);
           await ctx.stack.producer.published(taskId, 300_000);
           const methods = new Set(ctx.stack.upstream.rpcs.map((r) => r.method));
-          ctx.checks.gatewaySawConnectAndChatSend = methods.has("connect") && methods.has("chat.send");
-          ctx.checks.gatewaySawNothingElse = [...methods].every((m) => m === "connect" || m === "chat.send");
+          ctx.checks.gatewaySawConnectAndChatSend =
+            methods.has("connect") && methods.has("chat.send");
+          ctx.checks.gatewaySawNothingElse = [...methods].every(
+            (m) => m === "connect" || m === "chat.send",
+          );
           ctx.checks.publishedOnce = (await ctx.stack.producer.counters()).events?.published === 1;
         },
         { withThread: false, evidence: { mcp: ["run_task"], gateway: ["chat.send"] } },
@@ -1227,7 +1583,7 @@ async function runPilot(): Promise<number> {
       // The agent is mid-turn when it delegates, then goes idle; only then does the task finish.
       const initial = await beginInitialTurn(ctx);
       const runPromise = ctx.stack.upstream.nextRun();
-      const taskId = await runTask(ctx.stack);
+      const taskId = await runTask(ctx.stack, ctx);
       await bindAndNotify(ctx, taskId);
       await initial.idle();
       await releaseFinal(ctx, runPromise);
@@ -1244,19 +1600,26 @@ async function runPilot(): Promise<number> {
       ctx.children.push(r1, r2);
       const initial = await beginInitialTurn(ctx);
       const runPromise = ctx.stack.upstream.nextRun();
-      const taskId = await runTask(ctx.stack);
+      const taskId = await runTask(ctx.stack, ctx);
       await bindAndNotify(ctx, taskId);
       await initial.idle();
       await releaseFinal(ctx, runPromise);
       await Promise.all([waitTrace("r1", "event_received"), waitTrace("r2", "event_received")]);
       await signals.wait(
-        (s) => s.kind === "trace" && s.phase === "dispatch_completed" && (s.child === scoped("r1") || s.child === scoped("r2")),
+        (s) =>
+          s.kind === "trace" &&
+          s.phase === "dispatch_completed" &&
+          (s.child === scoped("r1") || s.child === scoped("r2")),
         "either receiver completes",
       );
       await delay(1_500);
-      const committed = tracesOf("r1", "inbox_committed").length + tracesOf("r2", "inbox_committed").length;
-      const duplicate = tracesOf("r1", "inbox_duplicate").length + tracesOf("r2", "inbox_duplicate").length;
-      ctx.checks.bothReceived = tracesOf("r1", "event_received").length === 1 && tracesOf("r2", "event_received").length === 1;
+      const committed =
+        tracesOf("r1", "inbox_committed").length + tracesOf("r2", "inbox_committed").length;
+      const duplicate =
+        tracesOf("r1", "inbox_duplicate").length + tracesOf("r2", "inbox_duplicate").length;
+      ctx.checks.bothReceived =
+        tracesOf("r1", "event_received").length === 1 &&
+        tracesOf("r2", "event_received").length === 1;
       ctx.checks.oneCommitOneDuplicate = committed === 1 && duplicate === 1;
       ctx.checks.oneInboxRow = ctx.store.inbox(ctx.key).length === 1;
       ctx.notes.push(
@@ -1268,70 +1631,107 @@ async function runPilot(): Promise<number> {
     });
 
     // 3. disconnect_replay ──────────────────────────────────────────────────
-    await scenario("disconnect_replay", 1, async (ctx) => {
-      const r1 = await startChild(ctx.name, "r1", { ...ctx, receiverId: "r1", stack: ctx.stack });
-      ctx.children.push(r1);
-      await r1.command("disconnect");
-      const initial = await beginInitialTurn(ctx);
-      const runPromise = ctx.stack.upstream.nextRun();
-      const taskId = await runTask(ctx.stack);
-      await bindAndNotify(ctx, taskId);
-      await initial.idle();
-      await releaseFinal(ctx, runPromise);
-      await ctx.stack.producer.published(taskId, 300_000);
-      ctx.checks.nothingReceivedWhileDisconnected = tracesOf("r1", "event_received").length === 0;
-      await delay(500);
-      await r1.command("reconnect");
-      await waitCompleted(ctx, "r1");
-      const resumed = signals.history.filter(
-        (s) => s.kind === "trace" && s.child === scoped("r1") && s.phase === "stream_active" && s.data.resumed === true,
-      );
-      ctx.checks.resumedFromCursor = resumed.length === 1;
-      ctx.checks.noGap = tracesOf("r1", "replay_gap").length === 0;
-      relTimings(ctx);
-    });
+    // The receiver submits while its stream is confirmed, then drops off
+    // before the task finishes: the completion is still published, and owed
+    // to its cursor on resume. The reconnect's one-shot reconciliation may
+    // read the task once; whichever of that read and the replay lands first,
+    // the continuation wakes once.
+    await scenario(
+      "disconnect_replay",
+      1,
+      async (ctx) => {
+        const r1 = await startChild(ctx.name, "r1", { ...ctx, receiverId: "r1", stack: ctx.stack });
+        ctx.children.push(r1);
+        const initial = await beginInitialTurn(ctx);
+        const runPromise = ctx.stack.upstream.nextRun();
+        const taskId = await runTask(ctx.stack, ctx);
+        await bindAndNotify(ctx, taskId);
+        await r1.command("disconnect");
+        await initial.idle();
+        await releaseFinal(ctx, runPromise);
+        await ctx.stack.producer.published(taskId, 300_000);
+        ctx.checks.nothingReceivedWhileDisconnected = tracesOf("r1", "event_received").length === 0;
+        await delay(500);
+        await r1.command("reconnect");
+        await waitCompleted(ctx, "r1");
+        const resumed = signals.history.filter(
+          (s) =>
+            s.kind === "trace" &&
+            s.child === scoped("r1") &&
+            s.phase === "stream_active" &&
+            s.data.resumed === true,
+        );
+        ctx.checks.resumedFromCursor = resumed.length === 1;
+        ctx.checks.noGap = tracesOf("r1", "replay_gap").length === 0;
+        relTimings(ctx);
+      },
+      { reconcileReads: 1 },
+    );
 
     // 4. producer_restart ───────────────────────────────────────────────────
     // The completion commits to the durable replay store while the subscriber
     // is away; the producer process is terminated; a fresh one starts on the
     // SAME store behind the SAME MCP endpoint; the subscriber resumes from its
     // persisted cursor and is owed the occurrence by the new generation.
-    await scenario("producer_restart", 1, async (ctx) => {
-      const r1 = await startChild(ctx.name, "r1", { ...ctx, receiverId: "r1", stack: ctx.stack });
-      ctx.children.push(r1);
-      await r1.command("disconnect");
-      const cursorBefore = ctx.store.subscription(ctx.key)!.cursor;
-      const initial = await beginInitialTurn(ctx);
-      const runPromise = ctx.stack.upstream.nextRun();
-      const taskId = await runTask(ctx.stack);
-      await bindAndNotify(ctx, taskId);
-      await initial.idle();
-      await releaseFinal(ctx, runPromise);
-      await ctx.stack.producer.published(taskId, 300_000);
-      ctx.checks.nothingReceivedWhileDisconnected = tracesOf("r1", "event_received").length === 0;
-      const first = ctx.stack.producer;
-      const second = await ctx.stack.restartProducer();
-      ctx.checks.newProducerGeneration = first.generation !== second.generation;
-      ctx.checks.firstGenerationKilled = scenarioTrace(ctx.name).some(
-        (r) => r.phase === "producer_exit" && r.generation === first.generation && r.signal === "SIGKILL",
-      );
-      await r1.command("reconnect");
-      await waitCompleted(ctx, "r1");
-      const rows = scenarioTrace(ctx.name);
-      const emitted = rows.filter((r) => r.phase === "event_emitted" && r.taskId === taskId);
-      const received = rows.filter((r) => r.phase === "event_received" && r.taskId === taskId);
-      ctx.checks.emittedOnlyByFirstGeneration = emitted.length === 1 && emitted[0]!.generation === first.generation;
-      ctx.checks.identicalEventId = received.length === 1 && received[0]!.eventId === emitted[0]?.eventId;
-      ctx.checks.noSecondChatSend = ctx.stack.upstream.rpcs.filter((r) => r.method === "chat.send").length === 1;
-      ctx.checks.noGap = tracesOf("r1", "replay_gap").length === 0;
-      ctx.checks.resumedFromPersistedCursor =
-        cursorBefore !== null &&
-        signals.history.some((s) => s.kind === "trace" && s.child === scoped("r1") && s.phase === "stream_active" && s.data.resumed === true);
-      const secondCounters = await second.counters();
-      ctx.checks.secondGenerationPublishedNothing = secondCounters.events?.published === 0;
-      ctx.checks.noDegradedStores = secondCounters.degradedStores === 0;
-      relTimings(ctx);
-    });
+    // A live-only task is never in the job store, so the new generation's
+    // get_task answers "not found": that read is recorded unresolved and the
+    // durable replay is what wakes the continuation.
+    await scenario(
+      "producer_restart",
+      1,
+      async (ctx) => {
+        const r1 = await startChild(ctx.name, "r1", { ...ctx, receiverId: "r1", stack: ctx.stack });
+        ctx.children.push(r1);
+        const initial = await beginInitialTurn(ctx);
+        const runPromise = ctx.stack.upstream.nextRun();
+        const taskId = await runTask(ctx.stack, ctx);
+        await bindAndNotify(ctx, taskId);
+        await r1.command("disconnect");
+        const cursorBefore = ctx.store.subscription(ctx.key)!.cursor;
+        await initial.idle();
+        await releaseFinal(ctx, runPromise);
+        await ctx.stack.producer.published(taskId, 300_000);
+        ctx.checks.nothingReceivedWhileDisconnected = tracesOf("r1", "event_received").length === 0;
+        const first = ctx.stack.producer;
+        const second = await ctx.stack.restartProducer();
+        ctx.checks.newProducerGeneration = first.generation !== second.generation;
+        ctx.checks.firstGenerationKilled = scenarioTrace(ctx.name).some(
+          (r) =>
+            r.phase === "producer_exit" &&
+            r.generation === first.generation &&
+            r.signal === "SIGKILL",
+        );
+        await r1.command("reconnect");
+        await waitCompleted(ctx, "r1");
+        const rows = scenarioTrace(ctx.name);
+        const emitted = rows.filter((r) => r.phase === "event_emitted" && r.taskId === taskId);
+        const received = rows.filter((r) => r.phase === "event_received" && r.taskId === taskId);
+        ctx.checks.emittedOnlyByFirstGeneration =
+          emitted.length === 1 && emitted[0]!.generation === first.generation;
+        ctx.checks.identicalEventId =
+          received.length === 1 && received[0]!.eventId === emitted[0]?.eventId;
+        ctx.checks.noSecondChatSend =
+          ctx.stack.upstream.rpcs.filter((r) => r.method === "chat.send").length === 1;
+        ctx.checks.noGap = tracesOf("r1", "replay_gap").length === 0;
+        ctx.checks.resumedFromPersistedCursor =
+          cursorBefore !== null &&
+          signals.history.some(
+            (s) =>
+              s.kind === "trace" &&
+              s.child === scoped("r1") &&
+              s.phase === "stream_active" &&
+              s.data.resumed === true,
+          );
+        const secondCounters = await second.counters();
+        ctx.checks.secondGenerationPublishedNothing = secondCounters.events?.published === 0;
+        ctx.checks.noDegradedStores = secondCounters.degradedStores === 0;
+        ctx.checks.reconciliationNeverClaimedCompletion = ctx.store
+          .reconciliations(ctx.key)
+          .every((r) => r.outcome !== "completed");
+        relTimings(ctx);
+      },
+      { reconcileReads: 1 },
+    );
 
     // 5. fast_completion sub-races ──────────────────────────────────────────
     await scenario(
@@ -1342,7 +1742,7 @@ async function runPilot(): Promise<number> {
         ctx.children.push(r1);
         ctx.stack.upstream.planInstant!("final-before-ack");
         ctx.timings.releasedAt = Date.now();
-        const taskId = await runTask(ctx.stack);
+        const taskId = await runTask(ctx.stack, ctx);
         await bindAndNotify(ctx, taskId);
         await waitCompleted(ctx, "r1");
         ctx.checks.publishedOnce = (await ctx.stack.producer.counters()).events?.published === 1;
@@ -1358,13 +1758,15 @@ async function runPilot(): Promise<number> {
       let taskId: string;
       if (ctx.stack.upstream.planInstant) {
         ctx.stack.upstream.planInstant("final-after-ack");
-        taskId = await runTask(ctx.stack);
+        taskId = await runTask(ctx.stack, ctx);
       } else {
         // Live: the final goes straight through; binding is what is delayed.
         const runPromise = ctx.stack.upstream.nextRun();
-        taskId = await runTask(ctx.stack);
+        taskId = await runTask(ctx.stack, ctx);
         await ctx.stack.upstream.releaseNow((await runPromise) as never);
-        ctx.notes.push("intervention: local taskId binding delayed until the live occurrence was committed");
+        ctx.notes.push(
+          "intervention: local taskId binding delayed until the live occurrence was committed",
+        );
       }
       await waitTrace("r1", "inbox_committed", 300_000);
       ctx.checks.bufferedUnmatched =
@@ -1378,22 +1780,33 @@ async function runPilot(): Promise<number> {
       const r1 = await startChild(ctx.name, "r1", { ...ctx, receiverId: "r1", stack: ctx.stack });
       ctx.children.push(r1);
       const runPromise = ctx.stack.upstream.nextRun();
-      const taskId = await runTask(ctx.stack);
+      const taskId = await runTask(ctx.stack, ctx);
       await bindAndNotify(ctx, taskId);
       // The authentic final is held at the gateway boundary until a real turn
       // has made the thread busy; then it is released into that turn.
       const run = await runPromise;
       await ctx.stack.upstream.finalArrived(run as never);
       r1.child.send({ type: "idle", threadId: ctx.threadId, idle: false });
-      const warmup = await host.startTurn(ctx.name, ctx.threadId, "Reply with only the word WAITING.", "warmup");
+      const warmup = await host.startTurn(
+        ctx.name,
+        ctx.threadId,
+        "Reply with only the word WAITING.",
+        "warmup",
+      );
       ctx.timings.releasedAt = Date.now();
       await ctx.stack.upstream.release(run as never);
       const matched = await waitTrace("r1", "task_matched", 300_000);
-      const warmupDone = await signals.wait((s) => s.kind === "turn_completed" && s.turnId === warmup, "warmup turn");
+      const warmupDone = await signals.wait(
+        (s) => s.kind === "turn_completed" && s.turnId === warmup,
+        "warmup turn",
+      );
       await waitCompleted(ctx, "r1");
-      const receiverTurn = host.turns.find((t) => t.scenario === ctx.name && t.source === "receiver");
+      const receiverTurn = host.turns.find(
+        (t) => t.scenario === ctx.name && t.source === "receiver",
+      );
       ctx.checks.eventArrivedWhileBusy = matched.at < warmupDone.at;
-      ctx.checks.wokeOnlyAfterIdle = receiverTurn !== undefined && receiverTurn.startedAt >= warmupDone.at;
+      ctx.checks.wokeOnlyAfterIdle =
+        receiverTurn !== undefined && receiverTurn.startedAt >= warmupDone.at;
       relTimings(ctx);
     });
 
@@ -1402,53 +1815,85 @@ async function runPilot(): Promise<number> {
     // flight: the new receiver reconciles against host history while the RPC
     // or turn may still be running.
     for (const [point, want] of Object.entries(RESTART_EXPECT)) {
-      await scenario(`receiver_restart/${point}`, want.turns, async (ctx) => {
-        const r1 = await startChild(ctx.name, "r1a", { ...ctx, receiverId: "r1", stack: ctx.stack, crashAt: point });
-        ctx.children.push(r1);
-        const initialCursor = ctx.store.subscription(ctx.key)!.cursor;
-        const runPromise = ctx.stack.upstream.nextRun();
-        const taskId = await runTask(ctx.stack);
-        await bindAndNotify(ctx, taskId);
-        const killed = signals.wait((s) => s.kind === "exit" && s.child === scoped("r1a"), "crash exit", 300_000);
-        await releaseFinal(ctx, runPromise);
-        const exit = (await killed) as Extract<Signal, { kind: "exit" }>;
-        ctx.checks.killedBySigkill = exit.signal === "SIGKILL";
-        const attemptsAtCrash = cx.wire.filter((w) => w.tag === `turn|${ctx.name}|receiver`).length;
-        const inFlightAtRestart = host.turns.some(
-          (t) => t.scenario === ctx.name && t.source === "receiver" && t.completedAt === undefined,
-        );
-        if (point === "after_complete") {
-          ctx.store.db.prepare("UPDATE subscriptions SET cursor = ? WHERE key = ?").run(initialCursor, ctx.key);
-          ctx.notes.push("cursor rewound to the pre-event position to force a redelivery");
-        }
-        const r1b = await startChild(ctx.name, "r1b", { ...ctx, receiverId: "r1", stack: ctx.stack });
-        ctx.children.push(r1b);
-        if (want.replay) {
-          await waitTrace("r1b", point === "after_complete" ? "inbox_duplicate" : "inbox_committed");
-        }
-        if (want.state === "completed" && point !== "after_complete") {
-          await waitTrace("r1b", "dispatch_completed", 300_000);
-        }
-        await receiverTurnsSettled(ctx);
-        // Long enough for a wrongful retry to show up as a turn/start; nothing waits on it.
-        await delay(3_000);
-        const [row] = ctx.store.dispatches();
-        const attempts = cx.wire.filter((w) => w.tag === `turn|${ctx.name}|receiver`).length;
-        ctx.checks.finalState = row?.state === want.state;
-        ctx.checks.noRetryAfterRestart =
-          attempts - attemptsAtCrash === (point === "before_inbox_commit" || point === "after_inbox_commit" ? 1 : 0);
-        ctx.checks.reconciledOnlyWhenOwed =
-          tracesOf("r1b", "reconcile_started").length === (want.reconciles ? 1 : 0);
-        if (want.state === "uncertain") ctx.checks.uncertainSurfaced = tracesOf("r1b", "dispatch_uncertain").length === 1;
-        if (inFlightAtRestart) {
-          ctx.notes.push("the dead receiver's turn was still running when the new receiver started");
-          ctx.checks.reconcileWaitedForIdle = tracesOf("r1b", "reconcile_waited_for_idle").some((s) => s.kind === "trace" && s.data.idle === true);
-        }
-        ctx.notes.push(
-          `state after restart: ${row?.state} (${row?.reason ?? "-"}); turn/start attempts before/after restart: ${attemptsAtCrash}/${attempts}`,
-        );
-        relTimings(ctx);
-      });
+      await scenario(
+        `receiver_restart/${point}`,
+        want.turns,
+        async (ctx) => {
+          const r1 = await startChild(ctx.name, "r1a", {
+            ...ctx,
+            receiverId: "r1",
+            stack: ctx.stack,
+            crashAt: point,
+          });
+          ctx.children.push(r1);
+          const initialCursor = ctx.store.subscription(ctx.key)!.cursor;
+          const runPromise = ctx.stack.upstream.nextRun();
+          const taskId = await runTask(ctx.stack, ctx);
+          await bindAndNotify(ctx, taskId);
+          const killed = signals.wait(
+            (s) => s.kind === "exit" && s.child === scoped("r1a"),
+            "crash exit",
+            300_000,
+          );
+          await releaseFinal(ctx, runPromise);
+          const exit = (await killed) as Extract<Signal, { kind: "exit" }>;
+          ctx.checks.killedBySigkill = exit.signal === "SIGKILL";
+          const attemptsAtCrash = cx.wire.filter(
+            (w) => w.tag === `turn|${ctx.name}|receiver`,
+          ).length;
+          const inFlightAtRestart = host.turns.some(
+            (t) =>
+              t.scenario === ctx.name && t.source === "receiver" && t.completedAt === undefined,
+          );
+          if (point === "after_complete") {
+            ctx.store.db
+              .prepare("UPDATE subscriptions SET cursor = ? WHERE key = ?")
+              .run(initialCursor, ctx.key);
+            ctx.notes.push("cursor rewound to the pre-event position to force a redelivery");
+          }
+          const r1b = await startChild(ctx.name, "r1b", {
+            ...ctx,
+            receiverId: "r1",
+            stack: ctx.stack,
+          });
+          ctx.children.push(r1b);
+          if (want.replay) {
+            await waitTrace(
+              "r1b",
+              point === "after_complete" ? "inbox_duplicate" : "inbox_committed",
+            );
+          }
+          if (want.state === "completed" && point !== "after_complete") {
+            await waitTrace("r1b", "dispatch_completed", 300_000);
+          }
+          await receiverTurnsSettled(ctx);
+          // Long enough for a wrongful retry to show up as a turn/start; nothing waits on it.
+          await delay(3_000);
+          const [row] = ctx.store.dispatches();
+          const attempts = cx.wire.filter((w) => w.tag === `turn|${ctx.name}|receiver`).length;
+          ctx.checks.finalState = row?.state === want.state;
+          ctx.checks.noRetryAfterRestart =
+            attempts - attemptsAtCrash ===
+            (point === "before_inbox_commit" || point === "after_inbox_commit" ? 1 : 0);
+          ctx.checks.reconciledOnlyWhenOwed =
+            tracesOf("r1b", "reconcile_started").length === (want.reconciles ? 1 : 0);
+          if (want.state === "uncertain")
+            ctx.checks.uncertainSurfaced = tracesOf("r1b", "dispatch_uncertain").length === 1;
+          if (inFlightAtRestart) {
+            ctx.notes.push(
+              "the dead receiver's turn was still running when the new receiver started",
+            );
+            ctx.checks.reconcileWaitedForIdle = tracesOf("r1b", "reconcile_waited_for_idle").some(
+              (s) => s.kind === "trace" && s.data.idle === true,
+            );
+          }
+          ctx.notes.push(
+            `state after restart: ${row?.state} (${row?.reason ?? "-"}); turn/start attempts before/after restart: ${attemptsAtCrash}/${attempts}`,
+          );
+          relTimings(ctx);
+        },
+        { reconcileReads: point === "before_inbox_commit" ? 1 : 0 },
+      );
     }
 
     // 7. negative control: the ordinary polling path, same instrumentation ──
@@ -1468,9 +1913,12 @@ async function runPilot(): Promise<number> {
           last = (res.structuredContent ?? {}) as typeof last;
           if (last.isTerminal !== true) await delay(500);
         }
-        ctx.notes.push(`check_task called ${checks}x; last status ${String(last.status)}, terminal ${String(last.isTerminal)}`);
+        ctx.notes.push(
+          `check_task called ${checks}x; last status ${String(last.status)}, terminal ${String(last.isTerminal)}`,
+        );
         // The control means something only if the poll actually found the job and saw it finish.
-        ctx.checks.checkTaskRetrievedTerminalJob = last.isTerminal === true && last.status === "completed";
+        ctx.checks.checkTaskRetrievedTerminalJob =
+          last.isTerminal === true && last.status === "completed";
         const core = (await ctx.stack.producer.counters()).core;
         const v = findViolations({
           mcp: ctx.stack.proxy.calls,
@@ -1479,18 +1927,24 @@ async function runPilot(): Promise<number> {
           host: { turnStarts: 0, turnCompletions: 0, expectedWakes: 0 },
           evidence: { mcp: ["run_task"], gateway: ["chat.send"] },
         });
-        const at = (boundary: string) => v.filter((x) => x.boundary === boundary).map((x) => x.detail);
+        const at = (boundary: string) =>
+          v.filter((x) => x.boundary === boundary).map((x) => x.detail);
         ctx.checks.evidencePresent = at("evidence").length === 0;
         ctx.checks.mcpBoundaryFlagsCheckTask = at("mcp").includes("tools/call check_task");
         ctx.checks.gatewayBoundaryFlagsTranscriptReads = at("gateway").some(
           (d) => d === "chat.history" || d === "sessions.messages.subscribe",
         );
-        ctx.checks.coreBoundaryFlagsWatchdogAndWait = core.watchdogArmed > 0 && core.waitForJobCalls > 0;
+        ctx.checks.coreBoundaryFlagsWatchdogAndWait =
+          core.watchdogArmed > 0 && core.waitForJobCalls > 0;
         ctx.checks.instrumentationDetectsPolling = countPolls(v) > 0;
         ctx.notes.push(`violations: ${v.map((x) => `${x.boundary}:${x.detail}`).join("; ")}`);
         relTimings(ctx);
       },
-      { eventsOn: false, withThread: false, evidence: { mcp: ["run_task"], gateway: ["chat.send"] } },
+      {
+        eventsOn: false,
+        withThread: false,
+        evidence: { mcp: ["run_task"], gateway: ["chat.send"] },
+      },
     );
   } catch (err) {
     fatal = (err as Error).message;
@@ -1514,10 +1968,17 @@ async function runPilot(): Promise<number> {
     reasoningEffort: "low",
     provider: process.env.PILOT_LOCAL_BASE_URL ? "local-base-url" : "account-login (temp copy)",
     scenarios: results,
-    allPassed: !fatal && results.length > 0 && results.every((r) => r.pass === true) && receiverIpc.leaks.length === 0,
+    allPassed:
+      !fatal &&
+      results.length > 0 &&
+      results.every((r) => r.pass === true) &&
+      receiverIpc.leaks.length === 0,
     ...(fatal ? { fatal } : {}),
     isolation: {
-      receiverIpc: { initPayloadsChecked: receiverIpc.checked, parentOnlyValuesFound: receiverIpc.leaks },
+      receiverIpc: {
+        initPayloadsChecked: receiverIpc.checked,
+        parentOnlyValuesFound: receiverIpc.leaks,
+      },
       copiedAuthChanged: authChanged,
       tempCodexHomeRemoved: !existsSync(iso.home),
       tempCodexWorkdirRemoved: !existsSync(iso.workdir),
@@ -1544,7 +2005,14 @@ async function runPilot(): Promise<number> {
     ["user path", /\/Users\//.test(written)] as const,
     ["volume path", /\/Volumes\//.test(written)] as const,
     ["raw prompt", /PILOT-ECHO-|Do not call any tools/.test(written)] as const,
-    ...(live ? ([["agent id", written.includes(`"${live.agentId}"`) || written.includes(`:${live.agentId}:`)]] as const) : []),
+    ...(live
+      ? ([
+          [
+            "agent id",
+            written.includes(`"${live.agentId}"`) || written.includes(`:${live.agentId}:`),
+          ],
+        ] as const)
+      : []),
   ].filter(([, hit]) => hit);
   summary.sanitization = { clean: leaks.length === 0, leaks: leaks.map(([l]) => l) };
   if (live && deviceStagedUnchanged === false) summary.allPassed = false;
@@ -1562,16 +2030,20 @@ async function runPilot(): Promise<number> {
         ? "skipped"
         : (r.outputs as unknown[]).length === 0
           ? "-"
-          : r.outputsMatchNonce
-            ? "nonce ok"
+          : r.outputsMatchKey
+            ? "key ok"
             : (r.outputs as unknown[]).join("|"),
     pass: r.pass,
   }));
   console.table(rows);
   for (const r of results) {
     if (r.pass !== true) {
-      const failed = Object.entries((r.checks as Record<string, boolean>) ?? {}).filter(([, v]) => !v).map(([k]) => k);
-      console.log(`FAILED ${String(r.scenario)}: ${failed.join(", ") || String(r.skipped ?? r.error)}`);
+      const failed = Object.entries((r.checks as Record<string, boolean>) ?? {})
+        .filter(([, v]) => !v)
+        .map(([k]) => k);
+      console.log(
+        `FAILED ${String(r.scenario)}: ${failed.join(", ") || String(r.skipped ?? r.error)}`,
+      );
     }
   }
   console.log(`trace:   ${tracePath}`);

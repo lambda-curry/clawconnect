@@ -156,6 +156,65 @@ describe("replay journal — cursor contract", () => {
     expect(j.between(2, 3)).toEqual([]);
   });
 
+  it("a suppressed position is skipped by between() and select(), never read as a gap, even once evicted", async () => {
+    const j = journal({ limits: { maxEvents: 2, maxAgeMs: 60_000 } });
+    for (const t of ["t1", "t2"]) await j.append(t);
+    j.suppress(1);
+    // The hole before t2 is closed by skipping t1, not by delivering it.
+    expect(j.between(0, 2)).toEqual([]);
+    expect(j.between(0, 3)?.map((e) => e.taskId)).toEqual(["t2"]);
+    expect(j.select(j.cursorOf(0), { nullStart: 0 })).toMatchObject({ truncated: false, cursor: j.cursorOf(1) });
+    expect(tasks(j.select(j.cursorOf(0), { nullStart: 0 }))).toEqual(["t2"]);
+    expect(tasks(j.select(null, { nullStart: 0 }))).toEqual(["t2"]);
+    // Count eviction takes t1; it is still covered rather than owed.
+    await j.append("task-3");
+    expect(j.floor).toBe(1);
+    expect(j.between(0, 3)?.map((e) => e.taskId)).toEqual(["t2"]);
+    // Evicting ONLY a suppressed occurrence does not truncate a resuming cursor.
+    expect(j.select(j.cursorOf(0), { nullStart: 0 })).toMatchObject({
+      truncated: false,
+      events: [
+        expect.objectContaining({ taskId: "t2" }),
+        expect.objectContaining({ taskId: "task-3" }),
+      ],
+    });
+    expect(j.select(null, { nullStart: 0 })).toMatchObject({ truncated: false });
+    // An unsuppressed eviction is still a gap and still truncates.
+    await j.append("t4");
+    expect(j.between(0, 4)).toBeUndefined();
+    expect(j.select(j.cursorOf(0), { nullStart: 0 }).truncated).toBe(true);
+    // A replacement epoch forgets every suppression.
+    await j.invalidate();
+    await j.append("t5");
+    expect(tasks(j.select(j.cursorOf(0), { nullStart: 0 }))).toEqual(["t5"]);
+  });
+
+  it("consecutive suppressed evictions beyond maxEvents stay covered without false gaps or truncation", async () => {
+    const j = journal({ limits: { maxEvents: 1, maxAgeMs: 60_000 } });
+    await j.append("t1");
+    j.suppress(1);
+    await j.append("t2");
+    j.suppress(2);
+    await j.append("task-3");
+    expect(j.floor).toBe(2);
+    // Both evicted positions (1 and 2) were suppressed: no gap and no truncation.
+    expect(j.between(0, 3)).toEqual([]);
+    const sel = j.select(j.cursorOf(0), { nullStart: 0 });
+    expect(sel.truncated).toBe(false);
+    expect(tasks(sel)).toEqual(["task-3"]);
+  });
+
+  it("a suppressed position is withheld from a maxAgeMs selection without marking it truncated", async () => {
+    let now = 1_000_000;
+    const j = journal({ now: () => now });
+    await j.append("t1");
+    now += 500;
+    await j.append("t2");
+    j.suppress(1);
+    expect(j.select(j.cursorOf(0), { nullStart: 0, maxAgeMs: 10_000 })).toMatchObject({ truncated: false });
+    expect(tasks(j.select(j.cursorOf(0), { nullStart: 0, maxAgeMs: 10_000 }))).toEqual(["t2"]);
+  });
+
   it("re-committing a retained eventId returns the original entry", async () => {
     const j = journal();
     const first = await j.append("t1");
@@ -306,6 +365,79 @@ describe("replay journal — unreadable snapshots", () => {
     expect(alice.epoch).not.toBe(bob.epoch);
     expect(alice.select(bob.cursorOf(0), { nullStart: alice.head }).events).toEqual([]);
   });
+
+  it("a fresh directory that refuses the first epoch is unwritable, not blocked, and a probe persists it once writable", async () => {
+    const dir = scratch();
+    chmodSync(dir, 0o500);
+    const degraded: StoreDegradation[] = [];
+    const j = journal({ dir, degraded });
+    expect(j).toMatchObject({ blocked: false, unwritable: true });
+    expect(degraded).toEqual([
+      expect.objectContaining({ kind: "event-replay", message: expect.stringContaining("could not persist a new replay epoch") }),
+    ]);
+    expect(await j.probe()).toBe(false);
+    expect(j.unwritable).toBe(true);
+    chmodSync(dir, 0o700);
+    expect(await j.probe()).toBe(true);
+    expect(j.writable).toBe(true);
+    expect(journal({ dir }).epoch).toBe(j.epoch);
+    await j.append("t1");
+    expect(journal({ dir }).head).toBe(1);
+    expect(degraded).toHaveLength(1);
+  });
+
+  it("a probe never clears a journal blocked on an unpreserved unreadable snapshot", async () => {
+    const dir = scratch();
+    const file = join(dir, `${ALICE}.json`);
+    writeFileSync(file, "{corrupt");
+    chmodSync(dir, 0o500);
+    const j = journal({ dir });
+    expect(j.blocked).toBe(true);
+    chmodSync(dir, 0o700);
+    expect(await j.probe()).toBe(false);
+    expect(j.blocked).toBe(true);
+    expect(readFileSync(file, "utf8")).toBe("{corrupt");
+  });
+
+  it.each([
+    [
+      "valid",
+      async (dir: string): Promise<string> => {
+        const existing = journal({ dir });
+        await existing.append("t1");
+        return existing.epoch;
+      },
+    ],
+    [
+      "corrupt",
+      async (dir: string): Promise<string> => {
+        writeFileSync(join(dir, `${ALICE}.json`), "{corrupt");
+        return "{corrupt";
+      },
+    ],
+  ] as const)(
+    "an inaccessible 0400 directory hiding an existing %s snapshot is blocked, never overwritten on probe()",
+    async (_kind, seed) => {
+      const dir = scratch();
+      const file = join(dir, `${ALICE}.json`);
+      await seed(dir);
+      const before = readFileSync(file, "utf8");
+      chmodSync(dir, 0o400);
+      const degraded: StoreDegradation[] = [];
+      try {
+        const j = journal({ dir, degraded });
+        expect(j.blocked).toBe(true);
+        expect(j.writable).toBe(false);
+        expect(degraded).toHaveLength(1);
+        chmodSync(dir, 0o700);
+        expect(await j.probe()).toBe(false);
+        expect(j.blocked).toBe(true);
+        expect(readFileSync(file, "utf8")).toBe(before);
+      } finally {
+        chmodSync(dir, 0o700);
+      }
+    },
+  );
 
   it("when preservation fails, the journal refuses every write and the file is untouched", async () => {
     const dir = scratch();
