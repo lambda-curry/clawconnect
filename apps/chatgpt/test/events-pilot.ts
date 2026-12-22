@@ -910,13 +910,28 @@ async function runPilot(): Promise<number> {
             extensions: [events],
           },
         );
-        await client.connect(
-          new StreamableHTTPClientTransport(new URL(url), {
-            requestInit: {
-              headers: { Authorization: `Bearer ${token}`, [EVENT_BINDING_HEADER]: binding },
-            },
-          }),
-        );
+        const transport = new StreamableHTTPClientTransport(new URL(url), {
+          requestInit: {
+            headers: { Authorization: `Bearer ${token}`, [EVENT_BINDING_HEADER]: binding },
+          },
+        });
+        let markActive!: () => void;
+        const active = new Promise<void>((resolve) => {
+          markActive = resolve;
+        });
+        await client.connect(transport);
+        const upstreamOnMessage = transport.onmessage;
+        transport.onmessage = (message) => {
+          if (
+            message &&
+            typeof message === "object" &&
+            "method" in message &&
+            message.method === "notifications/events/active"
+          ) {
+            markActive();
+          }
+          upstreamOnMessage?.(message);
+        };
         clients.push(client);
         await events.subscribe({
           name: "task.completed",
@@ -924,6 +939,20 @@ async function runPilot(): Promise<number> {
           delivery: "push",
           cursor: null,
         });
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            active,
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(
+                () => reject(new Error("pilot listener did not receive notifications/events/active")),
+                15_000,
+              );
+            }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
       };
       return {
         upstream,
@@ -1250,6 +1279,7 @@ async function runPilot(): Promise<number> {
         host: hostCapture,
         ...(opts.evidence ? { evidence: opts.evidence } : {}),
         reconcileReads: opts.reconcileReads ?? 0,
+        ...(opts.reconcileReads ? { reconcileTaskIds: ctx.taskId ? [ctx.taskId] : [] } : {}),
       };
       const violations = findViolations(captures);
       const dispatches = store.dispatches();
@@ -1435,8 +1465,12 @@ async function runPilot(): Promise<number> {
         ["gateway_final", from("parent", "gateway_final")],
         ["task_completed", from("producer", "task_completed", byTask)],
         ["event_emitted", from("producer", "event_emitted", byTask)],
-        ["event_received", any("event_received", byTask)],
-        ["inbox_committed", any("inbox_committed", byTask)],
+        ...(ctx.store.dispatches(ctx.threadId)[0]?.source === "snapshot"
+          ? []
+          : ([
+              ["event_received", any("event_received", byTask)],
+              ["inbox_committed", any("inbox_committed", byTask)],
+            ] as Array<[string, TraceRow | undefined]>)),
         [
           "dispatch_claimed",
           any("dispatch_claimed", (r) => byTask(r) && r.threadId === ctx.threadId),

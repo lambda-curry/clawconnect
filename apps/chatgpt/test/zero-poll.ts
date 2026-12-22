@@ -214,6 +214,8 @@ export interface BoundaryCaptures {
    * the allowance — is a poll.
    */
   reconcileReads?: number;
+  /** Optional allowlist of task IDs eligible for the one-shot reconciliation exemption. */
+  reconcileTaskIds?: readonly string[];
 }
 
 export interface Violation {
@@ -263,6 +265,7 @@ export function findViolations(c: BoundaryCaptures): Violation[] {
         call.tool === "get_task" &&
         call.detail === "core" &&
         call.taskId !== undefined &&
+        (!c.reconcileTaskIds || c.reconcileTaskIds.includes(call.taskId)) &&
         !reconciled.has(call.taskId) &&
         reconciled.size < (c.reconcileReads ?? 0);
       if (reconciliation) reconciled.add(call.taskId!);

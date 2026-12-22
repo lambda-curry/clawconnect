@@ -914,10 +914,11 @@ export class Receiver {
           ? "history_timeout"
           : `history_read_failed:${err instanceof Error ? err.name : typeof err}`;
     }
+    const idleAfterRead = host.isIdle(threadId);
     for (const row of own) {
       const observed = this.verdict(row, readError ? undefined : history);
       const provisional =
-        !idle && observed.state === "failed" && observed.reason === "turn_interrupted";
+        !idleAfterRead && observed.state === "failed" && observed.reason === "turn_interrupted";
       const base = { receiver: receiverId, taskId: row.taskId, from: row.state };
       const cachedFor = (turnId: string) =>
         host.completedTurns().find((t) => t.threadId === threadId && t.turnId === turnId);
@@ -996,7 +997,7 @@ export class Receiver {
           ? { state: "uncertain", reason: "host_busy", turnId: observed.turnId }
           : observed.state === "uncertain" && readError
             ? { state: "uncertain", reason: readError }
-            : observed.state === "uncertain" && !idle && observed.reason === "no_host_evidence"
+            : observed.state === "uncertain" && !idleAfterRead && observed.reason === "no_host_evidence"
               ? { state: "uncertain", reason: "host_busy" }
               : observed;
       const moved = store.recoverClaim(row, receiverId, outcome);
@@ -1030,13 +1031,14 @@ export class Receiver {
 
   private promptFor(row: DispatchRow, clientMessageId: string): string {
     const sub = this.o.store.subscription(row.subscriptionKey);
-    return this.o.prompt({
+    const built = this.o.prompt({
       key: row.subscriptionKey,
       agent: sub?.agent ?? "",
       threadId: row.threadId,
       taskId: row.taskId,
       clientMessageId,
     });
+    return built.includes(clientMessageId) ? built : `${built}\n[claim:${clientMessageId}]`;
   }
 
   private verdict(

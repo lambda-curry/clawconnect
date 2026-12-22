@@ -1118,7 +1118,13 @@ export class TaskEventsHub {
       this.counters.published += 1;
     } catch (err) {
       this.counters.publishFailed += 1;
-      if (!partition.journal.writable) this.endUnwritable(partition);
+      if (!partition.journal.writable) {
+        this.endUnwritable(partition);
+        const current = this.partitions.get(key);
+        if (current && current !== partition && current.journal === partition.journal) {
+          this.endUnwritable(current);
+        }
+      }
       throw err;
     }
   }

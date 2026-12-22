@@ -202,7 +202,9 @@ by count or age — say its own live emit failed and the bound has since
 passed), the later occurrence is **not** delivered: the stream ends without
 writing it, the client resumes from the last cursor it was actually given,
 and that resume is answered `truncated: true`. A stream never advances a
-cursor across an occurrence it did not deliver. Heartbeats carry the last
+cursor across an owed occurrence it did not deliver (occurrences suppressed
+in memory after a post-rename credential withdrawal are skipped by design
+rather than owed). Heartbeats carry the last
 position actually delivered, so a heartbeat cursor is always safe to resume
 from, and like every other write they are sent only while the stream's
 pair and credential are still entitled.

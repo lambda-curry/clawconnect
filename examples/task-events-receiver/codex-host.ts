@@ -203,13 +203,20 @@ export class CodexAppServer {
   }
 
   private readonly streams: CodexStreams;
+  private closedError?: Error;
 
   constructor(streams: CodexStreams) {
     this.streams = streams;
+    const onStreamError = (err: unknown) => {
+      const error =
+        err instanceof Error ? err : new Error(`codex transport error: ${String(err)}`);
+      this.failTransport(error);
+    };
+    streams.input.on("error", onStreamError);
+    streams.output.on("error", onStreamError);
+    streams.errors?.on("error", onStreamError);
     this.exited = streams.exited.then((code) => {
-      const failure = new Error("codex app-server exited");
-      for (const p of this.pending.values()) p.reject(failure);
-      this.pending.clear();
+      this.failTransport(new Error("codex app-server exited"));
       return code;
     });
     createInterface({ input: streams.output }).on("line", (line) => this.onLine(line));
@@ -221,8 +228,29 @@ export class CodexAppServer {
     }
   }
 
-  private write(message: Record<string, unknown>) {
-    this.streams.input.write(`${JSON.stringify(message)}\n`);
+  private failTransport(failure: Error): void {
+    if (!this.closedError) this.closedError = failure;
+    if (this.pending.size === 0) return;
+    const error = this.closedError;
+    for (const p of this.pending.values()) p.reject(error);
+    this.pending.clear();
+  }
+
+  private write(message: Record<string, unknown>): boolean {
+    if (this.closedError || this.streams.input.destroyed || this.streams.input.writableEnded) {
+      return false;
+    }
+    try {
+      this.streams.input.write(`${JSON.stringify(message)}\n`, (err) => {
+        if (err) this.failTransport(err);
+      });
+      return true;
+    } catch (err) {
+      this.failTransport(
+        err instanceof Error ? err : new Error(`codex write failed: ${String(err)}`),
+      );
+      return false;
+    }
   }
 
   private onLine(line: string) {
@@ -282,6 +310,7 @@ export class CodexAppServer {
   ): Promise<T> {
     const id = this.nextId++;
     this.wire.push({ at: Date.now(), method, ...(tag ? { tag } : {}) });
+    if (this.closedError) return Promise.reject(this.closedError);
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
@@ -297,7 +326,11 @@ export class CodexAppServer {
           reject(e);
         },
       });
-      this.write({ id, method, params });
+      if (!this.write({ id, method, params })) {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        reject(this.closedError ?? new Error("codex app-server transport closed"));
+      }
     });
   }
 
@@ -382,7 +415,13 @@ export class CodexAppServer {
   }
 
   async close(): Promise<void> {
-    this.streams.input.end();
+    if (!this.streams.input.destroyed && !this.streams.input.writableEnded) {
+      try {
+        this.streams.input.end();
+      } catch {
+        // Ignore teardown errors when the peer already closed stdin.
+      }
+    }
     const killer = setTimeout(() => this.streams.kill?.("SIGKILL"), 3_000);
     this.streams.kill?.("SIGTERM");
     await this.exited;
