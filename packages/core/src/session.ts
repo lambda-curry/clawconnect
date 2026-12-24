@@ -28,6 +28,7 @@ import { projectLogWindow } from "./log-projection.ts";
 import { appendJobLog, logHead, readJobLogLimits, trimJobLogs } from "./job-logs.ts";
 import {
   NO_SUMMARY_SENTINEL,
+  RunAbortedError,
   isParentObservationTimeout,
   type CheckMode,
   type ContinuationState,
@@ -276,6 +277,17 @@ export const MESSAGE_TOOL_VETO_PREAMBLE =
 
 function logDebug(message: string): void {
   console.error(message);
+}
+
+/** How long a cancel of a paused job waits for a run that is already resuming it. */
+const CANCEL_RESUME_GRACE_MS = 10_000;
+
+/** How long a wake can take to reach the transcript; measured at up to 1.6s. */
+const CANCEL_WAKE_GRACE_MS = 3_000;
+
+/** The job's current run yielded, and no run has continued it yet. */
+function isAwaitingContinuation(job: Job): boolean {
+  return job.parentRunId !== undefined && !!job.yieldedRunIds?.includes(job.parentRunId);
 }
 
 /**
@@ -634,6 +646,7 @@ export class SessionManager {
         pollCount: pj.pollCount,
         prompt: pj.prompt,
         parentRunId: pj.parentRunId,
+        yieldedRunIds: pj.yieldedRunIds,
         lastSeenSequence: pj.lastSeenSequence,
         upstreamState: "reconnecting",
         transcriptState: "replaying",
@@ -650,8 +663,11 @@ export class SessionManager {
       void this.gateway.resumeTranscript?.(
         pj.sessionKey,
         pj.lastSeenSequence,
-        (event) => {
+        (event, runId) => {
           if (job.status !== "running") return;
+          // A paused task shares its session with other callers' turns.
+          const paused = job.yieldedRunIds?.length;
+          if (paused && runId !== job.parentRunId && !job.yieldedRunIds?.includes(runId)) return;
           job.lastEventAt = Date.now();
           this.noteLiveActivity(job.jobId, event);
           this.pushLog(job, {
@@ -736,6 +752,7 @@ export class SessionManager {
         pollCount: j.pollCount,
         prompt: j.prompt,
         parentRunId: j.parentRunId,
+        yieldedRunIds: j.yieldedRunIds,
         lastSeenSequence: j.lastSeenSequence,
       }));
     this.store.save(active);
@@ -1673,6 +1690,7 @@ export class SessionManager {
           // upstreamRunIds map, which is cleared on clearReconciler) so a
           // restart doesn't lose which upstream run this job corresponds to.
           job.parentRunId = runId;
+          this.discardQuietRounds(jobId);
           this.persistActiveJobs();
           logDebug(`[job ${jobId.slice(0, 8)}] upstream runId ${runId}`);
         },
@@ -1720,7 +1738,22 @@ export class SessionManager {
             });
           }
         },
-        liveOnly ? { liveOnly: true, signal: observation.signal } : { signal: observation.signal },
+        {
+          ...(liveOnly ? { liveOnly: true } : {}),
+          signal: observation.signal,
+          onYield: (runId) => {
+            if (job.status !== "running") return;
+            job.yieldedRunIds = [...(job.yieldedRunIds ?? []), runId];
+            this.discardQuietRounds(jobId);
+            this.persistActiveJobs();
+            job.lastEventAt = Date.now();
+            this.pushLog(job, {
+              ts: Date.now(),
+              type: "lifecycle",
+              text: "The agent paused this turn to wait for background work — still running.",
+            });
+          },
+        },
       )
       .then(
         (reply) => {
@@ -1866,9 +1899,9 @@ export class SessionManager {
             return;
           }
           const message = err instanceof Error ? err.message : String(err);
-          // Someone asked for this. The upstream abort arrives here looking
-          // exactly like a failure, so the request is what distinguishes them.
-          if (this.cancelRequested.delete(jobId)) {
+          // Someone asked for this stop. A run that failed on its own while the
+          // request was out was not stopped by it, and reports its error.
+          if (this.cancelRequested.delete(jobId) && err instanceof RunAbortedError) {
             this.finishCancellation(job, true);
             return;
           }
@@ -1949,8 +1982,7 @@ export class SessionManager {
         text: "Stop requested by the caller.",
       });
       job.lastEventAt = Date.now();
-      operation = this.gateway
-        .abort(job.sessionKey, job.parentRunId)
+      operation = this.abortCurrentRun(job)
         .then((result) => {
           if (job.status !== "running") return;
           if (result.aborted) job.cancellationState = "acknowledged";
@@ -1976,6 +2008,53 @@ export class SessionManager {
       status: job.status,
       jobId: job.jobId,
     };
+  }
+
+  /**
+   * Abort whichever run is executing this job. A yielded job can change runs
+   * while the abort is out, and what became of the run it left says nothing
+   * about the one resuming it: stopping a paused run stops only the background
+   * work it still had. So a paused job gets a bounded search for that run
+   * before the answer counts. The transcript is read here because the live
+   * observer can miss a yield, and is gone after a restart.
+   */
+  private async abortCurrentRun(job: Job): Promise<{ aborted: boolean }> {
+    let deadline: number | undefined;
+    for (;;) {
+      const runId = job.parentRunId;
+      const result = await this.gateway.abort(job.sessionKey, runId);
+      if (result.aborted && !(runId && job.yieldedRunIds?.includes(runId))) return result;
+      deadline ??= Date.now() + CANCEL_RESUME_GRACE_MS;
+      // Stopped work wakes nothing, so then only a wake already on its way counts.
+      const quietBy = result.aborted ? Date.now() + CANCEL_WAKE_GRACE_MS : deadline;
+      let waking = false;
+      for (
+        let looked = false;
+        runId &&
+        job.status === "running" &&
+        job.parentRunId === runId &&
+        (!looked || isAwaitingContinuation(job)) &&
+        Date.now() < (waking ? deadline : Math.min(quietBy, deadline));
+        looked = true
+      ) {
+        if (looked) await new Promise((r) => setTimeout(r, 500));
+        const task = await this.gateway
+          .followTask?.(job.sessionKey, runId, job.yieldedRunIds ?? [], deadline - Date.now())
+          .catch(() => undefined);
+        if (job.parentRunId !== runId || !task?.yielded || task.answeredBy === runId) continue;
+        waking = task.waking;
+        if (task.answeredBy) job.parentRunId = task.answeredBy;
+        else if (!isAwaitingContinuation(job))
+          job.yieldedRunIds = [...(job.yieldedRunIds ?? []), runId];
+      }
+      if (job.status !== "running") return result;
+      if (job.parentRunId === runId) {
+        if (waking) throw new Error("the agent is resuming this task, in a run not yet known.");
+        return result;
+      }
+      if (Date.now() >= deadline)
+        throw new Error(`the agent resumed this task as run ${job.parentRunId}, still running.`);
+    }
   }
 
   /**
@@ -2027,20 +2106,26 @@ export class SessionManager {
    * cap and force a live run terminal.
    */
   private noteLiveActivity(jobId: string, event: GatewayEvent): void {
-    const state = this.reconcilers.get(jobId);
+    const state = this.discardQuietRounds(jobId);
     if (!state) return;
-    state.rounds = 0;
-    state.candidateText = "";
-    state.snapshotKey = "";
-    // Invalidates any round currently awaiting a transcript read, which
-    // captured this value before it changed.
-    state.activityGeneration += 1;
     if (event.type === "tool") state.outstandingTools += 1;
     // Floored: a `tool` start frame lost in a reconnect window would
     // otherwise drive this negative and permanently mask later tool work.
     else if (event.type === "tool-result") {
       state.outstandingTools = Math.max(0, state.outstandingTools - 1);
     }
+  }
+
+  /** Forget what quiet rounds have gathered, including one still awaiting its transcript read. */
+  private discardQuietRounds(jobId: string) {
+    const state = this.reconcilers.get(jobId);
+    if (!state) return undefined;
+    state.rounds = 0;
+    state.candidateText = "";
+    state.snapshotKey = "";
+    // An in-flight round captured this value before it changed.
+    state.activityGeneration += 1;
+    return state;
   }
 
   private settleObservation(jobId: string, observation: AbortController): void {
@@ -2092,7 +2177,11 @@ export class SessionManager {
 
     const message =
       failure ??
-      `Cancellation was requested, but OpenClaw reported no active run for session ${job.sessionKey}.`;
+      `Cancellation was requested, but OpenClaw reported no active run for session ${job.sessionKey}` +
+        `${job.parentRunId ? ` (checked run ${job.parentRunId})` : ""}.` +
+        (isAwaitingContinuation(job)
+          ? " The agent had paused this task to wait for background work, and may still resume it."
+          : "");
     job.cancellationState = "reconciled";
     this.setOutcome(job, "error", undefined, message, {
       resultSource: "parent",
@@ -2195,6 +2284,7 @@ export class SessionManager {
         samples: 2,
         intervalMs: RECONCILE_SAMPLE_INTERVAL_MS,
         runId: this.upstreamRunIds.get(job.jobId),
+        yieldedRunIds: job.yieldedRunIds,
       });
     } catch (err) {
       logDebug(
@@ -2520,6 +2610,7 @@ export class SessionManager {
         // keeps writing for minutes and never comes back to assistant-text.
         stableThreshold: 3,
         runId: job.parentRunId,
+        yieldedRunIds: job.yieldedRunIds,
         shouldAbort: () => job.status !== "running",
         onSample: (sample) => {
           // A read that resolves after the job was settled by something else
@@ -2881,6 +2972,8 @@ export class SessionManager {
         attempts: 4,
         intervalMs: 3_000,
         stableThreshold: 2,
+        runId: job.parentRunId,
+        yieldedRunIds: job.yieldedRunIds,
       });
     } catch (err) {
       // Lazy recheck is best-effort. Don't let a transient gateway error or
