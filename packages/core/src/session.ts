@@ -2011,8 +2011,8 @@ export class SessionManager {
    * Abort whichever run is executing this job. A yielded job can change runs
    * while the abort is out, and "nothing to stop" about the run it left says
    * nothing about the one resuming it. So a paused job gets a bounded search
-   * for that run before the answer counts; it is looked up here because after a
-   * restart no live observer is left to report it.
+   * for that run before the answer counts. The transcript is read here because
+   * the live observer can miss a yield, and is gone after a restart.
    */
   private async abortCurrentRun(job: Job): Promise<{ aborted: boolean }> {
     let deadline: number | undefined;
@@ -2021,13 +2021,23 @@ export class SessionManager {
       const result = await this.gateway.abort(job.sessionKey, runId);
       if (result.aborted) return result;
       deadline ??= Date.now() + CANCEL_RESUME_GRACE_MS;
-      while (job.status === "running" && isAwaitingContinuation(job) && Date.now() < deadline) {
-        const next = await this.gateway
-          .followTask(job.sessionKey, runId, job.yieldedRunIds!, deadline - Date.now())
-          .then((task) => task.answeredBy)
+      for (
+        let looked = false;
+        runId &&
+        job.status === "running" &&
+        job.parentRunId === runId &&
+        (!looked || isAwaitingContinuation(job)) &&
+        Date.now() < deadline;
+        looked = true
+      ) {
+        if (looked) await new Promise((r) => setTimeout(r, 500));
+        const task = await this.gateway
+          .followTask?.(job.sessionKey, runId, job.yieldedRunIds ?? [], deadline - Date.now())
           .catch(() => undefined);
-        if (next && job.parentRunId === runId) job.parentRunId = next;
-        else await new Promise((r) => setTimeout(r, 500));
+        if (job.parentRunId !== runId || !task?.yielded || task.answeredBy === runId) continue;
+        if (task.answeredBy) job.parentRunId = task.answeredBy;
+        else if (!isAwaitingContinuation(job))
+          job.yieldedRunIds = [...(job.yieldedRunIds ?? []), runId];
       }
       if (job.status !== "running" || job.parentRunId === runId) return result;
       if (Date.now() >= deadline)

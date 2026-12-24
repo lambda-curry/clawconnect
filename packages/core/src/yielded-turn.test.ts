@@ -483,6 +483,27 @@ describe("a yielded turn", () => {
     expect(job.summary).toBe("both steps done");
   });
 
+  it("delivers a continuation that ends before the yield is reported", async () => {
+    const completed: string[] = [];
+    const f = await fixture();
+    const { up } = f;
+    const job = f.sessions.submitTask(
+      { task: "do the thing" },
+      { liveOnly: { onCompleted: ({ taskId }) => completed.push(taskId) } },
+    );
+    await vi.waitFor(() => expect(job.parentRunId).toBe("run-1"));
+    up.persist("run-1", PROGRESS);
+    up.yieldCall("run-1");
+    up.wake("run-2");
+    up.final("run-2", "the real answer");
+    await settle();
+    expect(job.status).toBe("running");
+
+    up.yieldedFinal("run-1", PROGRESS);
+    await vi.waitFor(() => expect(completed).toEqual([job.jobId]));
+    expect(job.summary).toBe("the real answer");
+  });
+
   it("recovers past a run whose own yield was never reported", async () => {
     const { up, job } = await yieldedJob();
     up.wake("run-2");
@@ -624,6 +645,26 @@ describe("a yielded turn", () => {
     up.persist("run-2", "On it.");
     expect(await reloaded.requestCancel(job.jobId)).toMatchObject({ status: "cancelled" });
     expect(aborts.map((a) => a.runId)).toEqual(["run-1", "run-2"]);
+  });
+
+  it("cancels the run resuming one whose own yield was never reported", async () => {
+    const f = await fixture();
+    const { up, sessions, aborts, state } = f;
+    const job = sessions.submitTask({ task: "do the thing" });
+    await vi.waitFor(() => expect(job.parentRunId).toBe("run-1"));
+    state.active = true;
+    state.onAbort = (runId) => runId === "run-2";
+    up.persist("run-1", PROGRESS);
+    up.yieldCall("run-1");
+    const cancel = sessions.requestCancel(job.jobId);
+    // Still waiting for the background work, so the search has to outlast one look.
+    await vi.waitFor(() => expect(job.yieldedRunIds).toEqual(["run-1"]));
+    expect(job.status).toBe("running");
+    up.wake("run-2");
+    up.persist("run-2", "On it.");
+    await cancel;
+    expect(aborts.map((a) => a.runId)).toEqual(["run-1", "run-2"]);
+    expect(job.status).toBe("cancelled");
   });
 
   it("stops no run it finds only after the cancel's deadline", async () => {

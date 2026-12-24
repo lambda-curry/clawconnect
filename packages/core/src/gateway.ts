@@ -160,6 +160,13 @@ interface Frame {
 const MAX_PRE_RUNID_FRAMES = 500;
 
 /**
+ * Other runs of the session whose frames are held before the task pauses, in
+ * case the frame announcing the pause is late. Runs of one session take turns,
+ * so its continuation is among the newest.
+ */
+const MAX_UNPLACED_RUNS = 8;
+
+/**
  * A run that ended during a pause is looked up again while its transcript rows
  * may still be landing: 0.5s doubling, about 30s in all, then it is dropped.
  */
@@ -1833,8 +1840,8 @@ export class OpenClawGateway {
           yieldedRunIds.push(payload.runId);
           logDebug(`[openclaw-gateway] run ${runId} yielded — waiting for its continuation`);
           options.onYield?.(payload.runId);
-          // Its continuation may have been placed before this frame arrived.
-          adoptContinuation();
+          // Its continuation may have started, or ended, before this frame arrived.
+          if (candidates.size > 0) void placeCandidates();
         } else if (payload.state === "final") {
           const blocks = payload.message?.content ?? [];
           logDebug(
@@ -1917,8 +1924,8 @@ export class OpenClawGateway {
 
       let paused = false;
       const yieldedRunIds: string[] = [];
-      // Runs seen on this session during a pause, in order of appearance, with
-      // their frames held until the transcript says whose they are.
+      // Other runs seen on this session, in order of appearance, with their
+      // frames held until a pause, when the transcript says whose they are.
       type Candidate = { frames: Frame[]; ours: boolean; ended: boolean; retries: number };
       const candidates = new Map<string, Candidate>();
       let placing: "idle" | "reading" | "read-again" = "idle";
@@ -1938,6 +1945,8 @@ export class OpenClawGateway {
         if (!held) {
           held = { frames: [], ours: false, ended: false, retries: 0 };
           candidates.set(id, held);
+          if (!paused && candidates.size > MAX_UNPLACED_RUNS)
+            candidates.delete(candidates.keys().next().value!);
         }
         held.frames.push(frame);
         if (held.frames.length > MAX_PRE_RUNID_FRAMES) {
@@ -1948,7 +1957,7 @@ export class OpenClawGateway {
         if (payload.state === "final" || payload.state === "error" || payload.state === "aborted")
           held.ended = true;
         // By its first tool call or its end, a run has rows to be placed by.
-        if (held.ended || payload.stream === "tool") void placeCandidates();
+        if (paused && (held.ended || payload.stream === "tool")) void placeCandidates();
       };
 
       /** One read places every candidate it can; the rest stay held, never guessed. */
@@ -2011,7 +2020,7 @@ export class OpenClawGateway {
 
       const route = (frame: Frame) => {
         const id = (frame.payload as { runId?: string } | undefined)?.runId;
-        if (paused || (id && candidates.has(id))) holdCandidateFrame(frame);
+        if (paused || id !== runId) holdCandidateFrame(frame);
         else dispatch(frame);
       };
 
