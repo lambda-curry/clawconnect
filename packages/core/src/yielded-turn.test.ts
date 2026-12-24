@@ -273,6 +273,21 @@ describe("a yielded turn", () => {
     expect(job.error).toContain("model unavailable");
   });
 
+  it("reports a continuation that failed before writing anything", async () => {
+    const f = await yieldedJob();
+    const { up, job } = f;
+    up.wake("run-2");
+    f.history.push({
+      role: "custom",
+      customType: "run-failed-before-reply",
+      content: text("Your request couldn't be completed."),
+      details: { runId: "run-2", error: "model unavailable" },
+    });
+    up.error("run-2", "model unavailable");
+    await vi.waitFor(() => expect(job.status).toBe("error"));
+    expect(job.error).toContain("model unavailable");
+  });
+
   it("keeps the session busy, and cancels the run that is actually executing", async () => {
     const { up, job, sessions, aborts, sends } = await yieldedJob();
     const second = sessions.submitTask({ task: "another", sessionKey: job.sessionKey });
@@ -553,6 +568,26 @@ describe("a yielded turn", () => {
     up.persist("run-2", "On it.");
     expect(await reloaded.requestCancel(job.jobId)).toMatchObject({ status: "cancelled" });
     expect(aborts.map((a) => a.runId)).toEqual(["run-1", "run-2"]);
+  });
+
+  it("stops no run it finds only after the cancel's deadline", async () => {
+    const { up, job, sessions, aborts, state, gateway } = await yieldedJob();
+    state.active = true;
+    state.onAbort = () => false;
+    up.wake("run-2");
+    up.persist("run-2", "On it.");
+    const followTask = gateway.followTask.bind(gateway);
+    const now = Date.now;
+    vi.spyOn(gateway, "followTask").mockImplementation(async (...args) => {
+      const task = await followTask(...args);
+      // A reconnect can hold the lookup up for longer than its own timeout.
+      vi.spyOn(Date, "now").mockImplementation(() => now() + 11_000);
+      return task;
+    });
+    cleanups.push(() => void vi.restoreAllMocks());
+    await sessions.requestCancel(job.jobId);
+    expect(aborts.map((a) => a.runId)).toEqual(["run-1"]);
+    expect(job.terminalReason).toBe("cancellation-not-confirmed");
   });
 
   it("does not take another caller's answer when its own yield was never reported", async () => {

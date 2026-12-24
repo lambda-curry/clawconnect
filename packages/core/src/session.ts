@@ -2021,7 +2021,7 @@ export class SessionManager {
           .followTask(job.sessionKey, runId, job.yieldedRunIds!, deadline - Date.now())
           .then((task) => task.answeredBy)
           .catch(() => undefined);
-        if (next && job.parentRunId === runId) job.parentRunId = next;
+        if (next && job.parentRunId === runId && Date.now() < deadline) job.parentRunId = next;
         else await new Promise((r) => setTimeout(r, 500));
       }
       if (job.status !== "running" || job.parentRunId === runId) return result;

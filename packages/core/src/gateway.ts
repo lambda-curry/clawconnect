@@ -338,7 +338,14 @@ function isStreamedTextFrame(frame: Frame): boolean {
 
 /** The run that wrote a transcript row; "" when the row does not say. */
 function transcriptRunId(row: unknown): string {
-  const runId = (row as { __openclaw?: { runId?: unknown } } | null)?.__openclaw?.runId;
+  const { __openclaw, customType, details } = (row ?? {}) as {
+    __openclaw?: { runId?: unknown };
+    customType?: unknown;
+    details?: { runId?: unknown };
+  };
+  // A run that failed before writing anything leaves only this notice.
+  const notice = customType === "run-failed-before-reply" ? details?.runId : undefined;
+  const runId = __openclaw?.runId ?? notice;
   return typeof runId === "string" ? runId : "";
 }
 
