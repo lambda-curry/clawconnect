@@ -14,7 +14,7 @@ import { WebSocketServer, type WebSocket as ServerSocket } from "ws";
  * `yielded: true` with progress text, and the continuation is a new run. A run
  * another caller submits is an ordinary turn. The turn a finished command wakes
  * has its first transcript row marked, and `sessions.processes.list` says when
- * that command ran; a child session's wake names the child in its run id.
+ * that command ran; a child session's wake opens with a receipt that names the child.
  *
  * HOME moves before the import: the gateway writes its device identity there.
  * The quiet watchdog is sped up so a test can outlast it.
@@ -75,7 +75,10 @@ async function fixture() {
       if (f.method === "chat.history") {
         const answer = (ok = true) =>
           ok
-            ? reply(true, { messages: history, sessionInfo: { hasActiveRun: state.active } })
+            ? reply(true, {
+                messages: history.slice(-(f.params.limit as number)),
+                sessionInfo: { hasActiveRun: state.active },
+              })
             : reply(false, { message: "unavailable" });
         const intercept = f.params.maxChars === 4_000 ? state.onLookup : state.onRead;
         return intercept ? intercept(answer) : answer();
@@ -125,6 +128,13 @@ async function fixture() {
       wokenBy.set(runId, source);
       up.start(runId);
     },
+    /** What opens a run that a finished child session woke, or steers its result into one. */
+    receipt: (runId: string, childRunId: string) =>
+      up.row(runId, {
+        role: "assistant",
+        content: [{ type: "subagent_completion", text: "" }],
+        subagentCompletions: [{ runId: childRunId, sessionKey: "agent:main:subagent:c" }],
+      }),
     spawn: (runId: string, childRunId: string) =>
       up.row(runId, {
         role: "toolResult",
@@ -244,9 +254,8 @@ describe("a yielded turn", () => {
     await settle(500);
     expect(job.status).toBe("running");
 
-    // A caller whose turn runs between the command's end and the wake it causes.
+    // A turn between the command's end and the wake it causes, with no prompt to show.
     commands[0]!.endedAt = up.tick();
-    up.prompt("next-run", "another unrelated question");
     up.start("next-run");
     up.final("next-run", "another unrelated answer");
     await settle(300);
@@ -309,13 +318,22 @@ describe("a yielded turn", () => {
     up.persist("run-1", PROGRESS);
     up.yieldCall("run-1");
     up.yieldedFinal("run-1", PROGRESS);
-    up.wakeMarked("announce:child-9:yield-1", "subagent");
-    up.final("announce:child-9:yield-1", "someone else's child");
-    await settle();
+    up.wakeMarked("their-wake", "subagent");
+    up.receipt("their-wake", "child-9");
+    up.final("their-wake", "someone else's child");
+    // Callers choose their run ids, and a child's result can be steered into their turn.
+    up.start("caller-child-1");
+    up.final("caller-child-1", "a lookalike id's answer");
+    up.prompt("other-run", "unrelated question");
+    up.start("other-run");
+    up.receipt("other-run", "child-1");
+    up.final("other-run", "unrelated answer");
+    await settle(300);
     expect(job.status).toBe("running");
 
-    up.wakeMarked("announce:child-1:yield-1", "subagent");
-    up.final("announce:child-1:yield-1", "the child's result");
+    up.wakeMarked("our-wake", "subagent");
+    up.receipt("our-wake", "child-1");
+    up.final("our-wake", "the child's result");
     await vi.waitFor(() => expect(job.status).toBe("completed"));
     expect(job.summary).toBe("the child's result");
   });
@@ -547,6 +565,46 @@ describe("a yielded turn", () => {
     await cancel;
     expect(aborts.map((a) => a.runId)).toEqual(["run-1", "run-2"]);
     expect(job.status).toBe("cancelled");
+  });
+
+  it("follows a cancel to a child's wake that has only streamed text so far", async () => {
+    const f = await fixture();
+    const { up, aborts } = f;
+    const job = f.sessions.submitTask({ task: "do the thing" });
+    await vi.waitFor(() => expect(job.parentRunId).toBe("run-1"));
+    up.spawn("run-1", "child-1");
+    up.persist("run-1", PROGRESS);
+    up.yieldCall("run-1");
+    up.yieldedFinal("run-1", PROGRESS);
+    await settle();
+    f.state.onAbort = (runId) => runId === "our-wake";
+    up.wakeMarked("our-wake", "subagent");
+    up.streamed("our-wake", "The child says");
+    const cancel = f.sessions.requestCancel(job.jobId);
+    await settle();
+    up.receipt("our-wake", "child-1");
+    await cancel;
+    expect(aborts.map((a) => a.runId)).toEqual(["run-1", "our-wake"]);
+    expect(job.status).toBe("cancelled");
+  });
+
+  it("does not take another caller's answer when its own yield was never reported", async () => {
+    const f = await fixture();
+    const { up } = f;
+    const job = f.sessions.submitTask({ task: "do the thing" });
+    await vi.waitFor(() => expect(job.parentRunId).toBe("run-1"));
+    up.background("run-1");
+    up.persist("run-1", PROGRESS);
+    up.yieldCall("run-1");
+    up.prompt("other-run", "unrelated question");
+    for (let i = 0; i < 25; i++) up.persist("other-run", "unrelated answer");
+    await settle(500);
+    expect(job.status).toBe("running");
+
+    up.wake("run-2");
+    up.persist("run-2", "the real answer");
+    await vi.waitFor(() => expect(job.status).toBe("completed"), 3_000);
+    expect(job.summary).toBe("the real answer");
   });
 
   it("recovers only a finished continuation's text from the transcript", async () => {

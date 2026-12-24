@@ -352,6 +352,11 @@ function toolResultJson(row: Record<string, unknown>): Record<string, unknown> {
   }
 }
 
+/** Whether this row is a `sessions_yield` call that actually parked its run. */
+function isYieldRow(row: Record<string, unknown>): boolean {
+  return row.toolName === "sessions_yield" && toolResultJson(row).status === "yielded";
+}
+
 /** What `sessions.processes.list` says about when a background command ran. */
 type BackgroundCommand = { startedAt: number; endedAt?: number };
 
@@ -363,7 +368,8 @@ type BackgroundCommand = { startedAt: number; endedAt?: number };
  * Other callers share the session, so a run is claimed only on evidence that
  * the task's own work woke it:
  *
- * - A finished child session: the wake's run id names a child the task spawned.
+ * - A finished child session: the wake opens with OpenClaw's receipt for a
+ *   child the task spawned.
  * - A finished command: OpenClaw marks the wake, and every command that ended
  *   between the task's start and the wake was started during one of the task's
  *   runs. A session executes one run at a time, so the start time says whose a
@@ -379,7 +385,7 @@ export function followYieldedTask(
 ): { runs: Map<string, boolean | undefined>; answeredBy?: string } {
   const runs = new Map<string, boolean | undefined>();
   const spans = new Map<string, { from: number; to: number }>();
-  const children: string[] = [];
+  const children = new Set<unknown>();
   let current: string | undefined;
   let paused = false;
 
@@ -400,25 +406,31 @@ export function followYieldedTask(
     );
   };
 
+  const ownChildWoke = (row: Record<string, unknown>): boolean =>
+    Array.isArray(row.subagentCompletions) &&
+    row.subagentCompletions.some(
+      (child: { runId?: unknown }) => Boolean(child?.runId) && children.has(child.runId),
+    );
+
   for (const value of rows) {
-    const id = transcriptRunId(value);
+    const row = (value ?? {}) as Record<string, unknown>;
+    // A visible prompt names the run it started, which is therefore a caller's.
+    const prompted =
+      row.role === "user" && /^(.+):user$/.exec(String(row.idempotencyKey ?? ""))?.[1];
+    if (prompted) runs.set(prompted, taskRunIds.includes(prompted));
+    const id = transcriptRunId(row);
     if (!id) continue;
-    const row = value as Record<string, unknown>;
     if (!runs.has(id)) {
-      const resumes = () => children.some((child) => id.includes(child)) || ownCommandWoke(row);
+      const resumes = () => ownChildWoke(row) || ownCommandWoke(row);
       runs.set(id, taskRunIds.includes(id) || (paused && resumes()));
     }
     if (!runs.get(id)) continue;
     current = id;
     const at = Number(row.timestamp);
     spans.set(id, { from: spans.get(id)?.from ?? at, to: at });
-    const result = row.role === "toolResult" ? toolResultJson(row) : {};
-    if (row.toolName === "sessions_spawn" && result.runId && typeof result.runId === "string")
-      children.push(result.runId);
+    if (row.toolName === "sessions_spawn") children.add(toolResultJson(row).runId);
     // A yield ends the run, so a later row of the same run means it went on.
-    paused =
-      yieldedRunIds.includes(id) ||
-      (row.toolName === "sessions_yield" && result.status === "yielded");
+    paused = yieldedRunIds.includes(id) || isYieldRow(row);
   }
   return { runs, answeredBy: paused ? undefined : current };
 }
@@ -1302,15 +1314,25 @@ export class OpenClawGateway {
     upstream: RunObservation["upstream"];
   } | null> {
     try {
-      const res = (await this.sendRpc(
-        "chat.history",
-        { sessionKey, limit: yieldedRunIds.length > 0 ? 1_000 : 20, maxChars: 200_000 },
-        20_000,
-      )) as { messages?: unknown; sessionInfo?: unknown };
-      const messages = Array.isArray(res?.messages) ? res.messages : [];
-      const upstream = classifyUpstreamRun(res?.sessionInfo, runId);
+      const read = async (limit: number) => {
+        const res = (await this.sendRpc(
+          "chat.history",
+          { sessionKey, limit, maxChars: 200_000 },
+          20_000,
+        )) as { messages?: unknown; sessionInfo?: unknown };
+        return { ...res, messages: Array.isArray(res?.messages) ? res.messages : [] };
+      };
+      const isOurs = (row: unknown) => transcriptRunId(row) === runId;
+      let res = await read(yieldedRunIds.length > 0 ? 1_000 : 20);
+      // Only other runs' rows on a short page: ours may have yielded further back.
+      if (yieldedRunIds.length === 0 && runId && res.messages.some(transcriptRunId)) {
+        if (!res.messages.some(isOurs)) res = await read(1_000);
+      }
+      const { messages } = res;
+      const upstream = classifyUpstreamRun(res.sessionInfo, runId);
       let answerRows = messages;
-      if (yieldedRunIds.length > 0) {
+      // The yield itself may be known only from here, if its live frame was lost.
+      if (yieldedRunIds.length > 0 || messages.some((row) => isOurs(row) && isYieldRow(row))) {
         const task = followYieldedTask(
           messages,
           runId ? [...yieldedRunIds, runId] : yieldedRunIds,
@@ -1913,10 +1935,13 @@ export class OpenClawGateway {
           // tool call or a terminal frame can be the answer itself.
           held.frames.splice(Math.max(held.frames.findIndex(isStreamedTextFrame), 0), 1);
         }
-        if (payload.state === "final" || payload.state === "error" || payload.state === "aborted")
+        const isNew = held.frames.length === 1;
+        if (payload.state === "final" || payload.state === "error" || payload.state === "aborted") {
           held.ended = true;
-        // By its first tool call or its end, a run has rows to be placed by.
-        if (held.ended || payload.stream === "tool") void placeCandidates();
+          held.retries = 0;
+        }
+        // A child's receipt opens its wake; other runs show rows by a tool call or their end.
+        if (isNew || held.ended || payload.stream === "tool") void placeCandidates();
       };
 
       /** One read places every candidate it can; the rest stay held, never guessed. */
@@ -1958,9 +1983,10 @@ export class OpenClawGateway {
         if (readAgain) return placeCandidates();
         let retries = PLACEMENT_MAX_RETRIES;
         for (const [id, candidate] of candidates) {
-          if (candidate.ours || !candidate.ended) continue;
-          if (candidate.retries >= PLACEMENT_MAX_RETRIES) candidates.delete(id);
-          else retries = Math.min(retries, candidate.retries++);
+          if (candidate.ours) continue;
+          if (candidate.retries < PLACEMENT_MAX_RETRIES)
+            retries = Math.min(retries, candidate.retries++);
+          else if (candidate.ended) candidates.delete(id);
         }
         if (retries < PLACEMENT_MAX_RETRIES) {
           setTimeout(() => {
