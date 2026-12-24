@@ -278,6 +278,9 @@ function logDebug(message: string): void {
   console.error(message);
 }
 
+/** How long a cancel of a paused job waits for a run that is already resuming it. */
+const CANCEL_RESUME_GRACE_MS = 10_000;
+
 /** The job's current run yielded, and no run has continued it yet. */
 function isAwaitingContinuation(job: Job): boolean {
   return job.parentRunId !== undefined && !!job.yieldedRunIds?.includes(job.parentRunId);
@@ -2003,13 +2006,19 @@ export class SessionManager {
   /**
    * Abort whichever run is executing this job. A yielded job can change runs
    * while the abort is out, and "nothing to stop" about the run it left says
-   * nothing about the one it is on now.
+   * nothing about the one resuming it — which may have started and not been
+   * placed yet, so a paused job gets a bounded wait for that before it counts.
    */
   private async abortCurrentRun(job: Job): Promise<{ aborted: boolean }> {
     for (;;) {
       const runId = job.parentRunId;
       const result = await this.gateway.abort(job.sessionKey, runId);
-      if (result.aborted || job.status !== "running" || job.parentRunId === runId) return result;
+      if (result.aborted) return result;
+      const deadline = Date.now() + CANCEL_RESUME_GRACE_MS;
+      while (job.status === "running" && isAwaitingContinuation(job) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      if (job.status !== "running" || job.parentRunId === runId) return result;
     }
   }
 
@@ -2208,16 +2217,10 @@ export class SessionManager {
     // summary AND release the session guard out from under live work.
     // Nothing upstream can tell us more than we already know, so this
     // doesn't even spend the transcript read.
-    // A yielded turn waiting for its continuation is the same case: the wait
-    // explains the silence, and nothing in the transcript is its answer yet.
-    const paused = isAwaitingContinuation(job);
-    if (owner.outstandingTools > 0 || paused) {
+    if (owner.outstandingTools > 0) {
       logDebug(
         `[job ${job.jobId}] quiet for ${Math.round(quietSinceMs / 1000)}s but ` +
-          (paused
-            ? "waiting for a yielded turn to continue"
-            : `${owner.outstandingTools} tool call(s) still in flight`) +
-          " — not reconciling",
+          `${owner.outstandingTools} tool call(s) still in flight — not reconciling`,
       );
       this.scheduleReconcile(job, RECONCILE_QUIET_MS);
       return;
@@ -2933,6 +2936,7 @@ export class SessionManager {
         attempts: 4,
         intervalMs: 3_000,
         stableThreshold: 2,
+        runId: job.parentRunId,
         yieldedRunIds: job.yieldedRunIds,
       });
     } catch (err) {

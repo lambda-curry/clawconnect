@@ -12,9 +12,8 @@ import { WebSocketServer, type WebSocket as ServerSocket } from "ws";
  * Runs the real gateway client and SessionManager against a WebSocket fixture
  * whose frames follow a live capture: the yielded run's `final` carries
  * `yielded: true` with progress text, and the continuation is a new run. A run
- * another caller submits has an input receipt before it starts and a visible
- * prompt under `<runId>:user`; a background-command wake has neither, and a
- * child-session wake has a receipt but no visible prompt.
+ * another caller submits is an ordinary turn; the turn OpenClaw starts itself
+ * has its first transcript row marked with what woke it.
  *
  * HOME moves before the import: the gateway writes its device identity there.
  * The quiet watchdog is sped up so a test can outlast it.
@@ -38,21 +37,22 @@ afterEach(async () => {
 async function fixture() {
   const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
   await once(wss, "listening");
-  const history: unknown[] = [];
+  type Row = { content: ReturnType<typeof text>; [key: string]: unknown };
+  const history: Row[] = [];
   const aborts: Array<Record<string, unknown>> = [];
-  const receipts = new Map<string, "pending" | "consumed">();
+  const wokenBy = new Map<string, string>();
   const state = {
-    /** Answers a receipt lookup; the default is what the ledger holds. */
-    lookup: undefined as undefined | ((runId: string, answer: (ok: boolean) => void) => void),
-    /** Delays a plain transcript read until called. */
-    onRead: undefined as undefined | ((answer: () => void) => void),
+    /** Intercepts a lookup of whose runs these are, or a read of the answer text. */
+    onLookup: undefined as undefined | ((answer: (ok?: boolean) => void) => void),
+    onRead: undefined as undefined | ((answer: (ok?: boolean) => void) => void),
+    active: false,
     onAbort: undefined as undefined | ((runId: unknown) => Promise<boolean> | boolean),
   };
   let socket: ServerSocket | undefined;
   let sessionKey = "";
   let sends = 0;
   const event = (name: string, payload: Record<string, unknown>) =>
-    socket!.send(JSON.stringify({ type: "event", event: name, payload: { sessionKey, ...payload } }));
+    socket?.send(JSON.stringify({ type: "event", event: name, payload: { sessionKey, ...payload } }));
 
   wss.on("connection", (s) => {
     socket = s;
@@ -67,23 +67,12 @@ async function fixture() {
         s.send(JSON.stringify({ type: "res", id: f.id, ok, [ok ? "payload" : "error"]: payload }));
       if (f.method === "connect") return reply(true, { protocol: 4 });
       if (f.method === "chat.history") {
-        const ids = f.params.inputRunIds as string[] | undefined;
         const answer = (ok = true) =>
           ok
-            ? reply(true, {
-                messages: history,
-                hasMore: false,
-                sessionId: "s-1",
-                ...(ids && {
-                  inputReceipts: ids
-                    .filter((runId) => receipts.has(runId))
-                    .map((runId) => ({ runId, state: receipts.get(runId) })),
-                }),
-              })
+            ? reply(true, { messages: history, sessionInfo: { hasActiveRun: state.active } })
             : reply(false, { message: "unavailable" });
-        if (ids && state.lookup) return state.lookup(ids[0]!, answer);
-        if (!ids && state.onRead) return state.onRead(answer);
-        return answer();
+        const intercept = f.params.maxChars === 1_000 ? state.onLookup : state.onRead;
+        return intercept ? intercept(answer) : answer();
       }
       if (f.method === "chat.abort") {
         aborts.push(f.params);
@@ -101,41 +90,42 @@ async function fixture() {
 
   /** What OpenClaw does, one call per observable step. */
   const up = {
-    /** Recorded, not yet in the transcript: all a caller's run has when it starts. */
-    submit: (runId: string) => {
-      receipts.set(runId, "pending");
-      event("chat", { runId, state: "status", phase: "preparing_context" });
-    },
-    /** A wake OpenClaw records in the same ledger, with its prompt hidden. */
-    wake: (runId: string) => receipts.set(runId, "consumed"),
-    prompt: (runId: string, body: string) => {
-      receipts.set(runId, "consumed");
+    prompt: (runId: string, body: string) =>
       history.push({
         role: "user",
         content: text(body),
         provenance: { kind: "external_user" },
         idempotencyKey: `${runId}:user`,
-      });
+      }),
+    /** OpenClaw starts a run itself; `source` is what it says woke it. */
+    wake: (runId: string, source = "exec") => {
+      wokenBy.set(runId, source);
+      up.start(runId);
     },
-    start: (runId: string, sessionId = "s-1") =>
-      event("agent", { runId, sessionId, stream: "lifecycle", data: { phase: "start" } }),
+    start: (runId: string) =>
+      event("agent", { runId, stream: "lifecycle", data: { phase: "start" } }),
     tool: (runId: string, name: string, args: Record<string, unknown>) =>
       event("agent", { runId, stream: "tool", data: { phase: "start", name, args } }),
     streamed: (runId: string, body: string) =>
       event("agent", { runId, stream: "assistant", data: { text: body } }),
     delta: (runId: string, body: string) =>
       event("chat", { runId, state: "delta", message: { content: text(body) } }),
+    row: (runId: string, row: Row) => {
+      const source = wokenBy.get(runId);
+      wokenBy.delete(runId);
+      history.push({ ...row, __openclaw: { runId, ...(source && { continuation: { source } }) } });
+    },
     persist: (runId: string, body: string) =>
-      history.push({ role: "assistant", content: text(body), __openclaw: { runId } }),
+      up.row(runId, { role: "assistant", content: text(body) }),
     final: (runId: string, body: string) => {
       up.persist(runId, body);
-      event("chat", { runId, state: "final", stopReason: "stop", message: { content: text(body) } });
+      up.liveFinal(runId, body);
     },
+    liveFinal: (runId: string, body: string) =>
+      event("chat", { runId, state: "final", stopReason: "stop", message: { content: text(body) } }),
     yields: (runId: string, body: string) => {
-      history.push(
-        { role: "assistant", content: text(body), __openclaw: { runId } },
-        { role: "toolResult", content: text('{"status":"yielded"}'), __openclaw: { runId } },
-      );
+      up.persist(runId, body);
+      up.row(runId, { role: "toolResult", toolName: "sessions_yield", content: text("{}") });
       event("agent", { runId, stream: "lifecycle", data: { phase: "end", yielded: true } });
       up.yieldedFinal(runId, body);
     },
@@ -166,7 +156,7 @@ async function fixture() {
     wss.clients.forEach((c) => c.terminate());
     await new Promise<void>((r) => wss.close(() => r()));
   });
-  return { gateway, sessions, up, aborts, state, saved, sends: () => sends };
+  return { gateway, sessions, up, aborts, state, saved, history, sends: () => sends };
 }
 
 const settle = (ms = 60) => new Promise((r) => setTimeout(r, ms));
@@ -186,7 +176,7 @@ describe("a yielded turn", () => {
     expect(job).toMatchObject({ status: "running" });
     expect(job.summary).toBeUndefined();
 
-    up.start("run-2");
+    up.wake("run-2");
     up.final("run-2", "the real answer");
     await vi.waitFor(() => expect(job.status).toBe("completed"));
     expect(job).toMatchObject({ summary: "the real answer", terminalReason: "live-final" });
@@ -194,13 +184,13 @@ describe("a yielded turn", () => {
 
   it("stays running when the continuation yields again", async () => {
     const { up, job } = await yieldedJob();
-    up.start("run-2");
+    up.wake("run-2");
     up.delta("run-2", "Step one is done.");
     up.yields("run-2", "Step one is done. Waiting for step two.");
     await settle();
     expect(job.status).toBe("running");
 
-    up.start("run-3");
+    up.wake("run-3");
     up.final("run-3", "both steps done");
     await vi.waitFor(() => expect(job.status).toBe("completed"));
     expect(job.summary).toBe("both steps done");
@@ -215,7 +205,7 @@ describe("a yielded turn", () => {
     await settle(500);
     expect(job.status).toBe("running");
 
-    up.start("run-2");
+    up.wake("run-2");
     up.final("run-2", "the real answer");
     await vi.waitFor(() => expect(job.status).toBe("completed"));
     expect(job.summary).toBe("the real answer");
@@ -229,7 +219,7 @@ describe("a yielded turn", () => {
     expect(completed).toEqual([]);
     expect(job.status).toBe("running");
 
-    up.start("run-2");
+    up.wake("run-2");
     up.final("run-2", "the real answer");
     await vi.waitFor(() => expect(completed).toEqual([job.jobId]));
     expect(job).toMatchObject({ status: "completed", summary: "the real answer" });
@@ -237,7 +227,8 @@ describe("a yielded turn", () => {
 
   it("reports the continuation's failure as the task's error", async () => {
     const { up, job } = await yieldedJob();
-    up.start("run-2");
+    up.wake("run-2");
+    up.persist("run-2", "");
     up.error("run-2", "model unavailable");
     await vi.waitFor(() => expect(job.status).toBe("error"));
     expect(job.error).toContain("model unavailable");
@@ -249,7 +240,9 @@ describe("a yielded turn", () => {
     expect(second.status).toBe("error");
     expect(sends()).toBe(1);
 
-    up.start("run-2");
+    up.wake("run-2");
+    up.persist("run-2", "On it.");
+    up.tool("run-2", "exec", { command: "sleep 60" });
     await vi.waitFor(() => expect(job.parentRunId).toBe("run-2"));
     await sessions.requestCancel(job.jobId);
     expect(aborts).toMatchObject([{ runId: "run-2" }]);
@@ -260,62 +253,68 @@ describe("a yielded turn", () => {
     expect(job.status).toBe("cancelled");
   });
 
-  it("accepts a child-session wake, which has a receipt but no visible prompt", async () => {
+  it("accepts a child session's wake", async () => {
     const { up, job } = await yieldedJob();
-    up.wake("announce:child");
-    up.start("announce:child");
+    up.wake("announce:child", "subagent");
     up.final("announce:child", "the child's result");
     await vi.waitFor(() => expect(job.status).toBe("completed"));
     expect(job.summary).toBe("the child's result");
   });
 
-  it("waits out a caller's run whose prompt is not in the transcript yet", async () => {
+  it("publishes nothing for a run no wake explains, even with no prompt to show", async () => {
     const completed: string[] = [];
     const { up, job } = await yieldedJob({
       liveOnly: { onCompleted: ({ taskId }) => completed.push(taskId) },
     });
-    up.submit("other-run");
-    up.start("other-run");
+    up.start("other-ingress");
+    up.final("other-ingress", "unrelated answer");
+    up.wake("restarted", "restart");
+    up.final("restarted", "an interrupted turn, resumed");
+    up.error("refused-run", "attachment too large");
     await settle();
-    up.prompt("other-run", "unrelated question");
-    up.final("other-run", "unrelated answer");
-    await settle(700);
     expect(job.status).toBe("running");
     expect(completed).toEqual([]);
 
-    up.start("run-2");
+    up.wake("run-2");
     up.final("run-2", "the real answer");
     await vi.waitFor(() => expect(completed).toEqual([job.jobId]));
     expect(job.summary).toBe("the real answer");
   });
 
-  it("ignores another caller's submission that fails before it runs", async () => {
+  it("claims no wake once another caller is waiting on background work too", async () => {
     const { up, job } = await yieldedJob();
-    up.error("refused-run", "attachment too large");
-    await settle();
-    expect(job.status).toBe("running");
-  });
-
-  it("keeps waiting on one unplaceable run while it adopts the right one", async () => {
-    const { up, job, state } = await yieldedJob();
-    state.lookup = (runId, answer) => answer(runId !== "other-run");
+    up.prompt("other-run", "run something slow");
     up.start("other-run");
-    up.final("other-run", "whose answer is this");
+    up.yields("other-run", "Running yours too.");
+    up.wake("someone's");
+    up.final("someone's", "whose command was this");
     await settle();
     expect(job.status).toBe("running");
-
-    up.start("run-2");
-    up.final("run-2", "the real answer");
-    await vi.waitFor(() => expect(job.status).toBe("completed"));
-    expect(job.summary).toBe("the real answer");
   });
 
-  it("does not trust a receipt lookup answered for another session incarnation", async () => {
-    const { up, job } = await yieldedJob();
-    up.start("after-reset", "s-2");
-    up.final("after-reset", "whose answer is this");
+  it("adopts a run once a failed lookup succeeds", async () => {
+    // Live-only: no watchdog to find the answer first.
+    const { up, job, state } = await yieldedJob({ liveOnly: { onCompleted: () => {} } });
+    state.onLookup = (answer) => {
+      state.onLookup = undefined;
+      answer(false);
+    };
+    up.wake("run-2");
+    up.final("run-2", "the real answer");
+    await vi.waitFor(() => expect(job.status).toBe("completed"), 2_000);
+    expect(job).toMatchObject({ summary: "the real answer", terminalReason: "live-final" });
+  });
+
+  it("waits for a finished run's rows to land before placing it", async () => {
+    // Live-only: no watchdog to find the answer first.
+    const { up, job } = await yieldedJob({ liveOnly: { onCompleted: () => {} } });
+    up.wake("run-2");
+    up.liveFinal("run-2", "the real answer");
     await settle();
     expect(job.status).toBe("running");
+    up.persist("run-2", "the real answer");
+    await vi.waitFor(() => expect(job.status).toBe("completed"), 2_000);
+    expect(job).toMatchObject({ summary: "the real answer", terminalReason: "live-final" });
   });
 
   it("never falls back to the paused turn's text when its continuation has none", async () => {
@@ -324,40 +323,29 @@ describe("a yielded turn", () => {
     await vi.waitFor(() => expect(job.parentRunId).toBe("run-1"));
     f.up.delta("run-1", PROGRESS);
     f.up.yields("run-1", PROGRESS);
-    f.up.start("run-2");
+    f.up.wake("run-2");
     f.up.final("run-2", "");
     await vi.waitFor(() => expect(job.recovery?.reason).toBe("no_live_final_text"), 8_000);
     expect(job.status).toBe("running");
   }, 10_000);
 
-  it("adopts a run once a failed lookup succeeds", async () => {
-    const { up, job, state } = await yieldedJob();
-    state.lookup = (_runId, answer) => {
-      state.lookup = undefined;
-      answer(false);
-    };
-    up.start("run-2");
-    up.final("run-2", "the real answer");
-    await vi.waitFor(() => expect(job.status).toBe("completed"), 2_000);
-    expect(job.summary).toBe("the real answer");
-  });
-
   it("keeps a second continuation that finishes before the first is placed", async () => {
     const { up, job, state } = await yieldedJob();
     const held: Array<() => void> = [];
-    state.lookup = (_runId, answer) => held.push(() => answer(true));
-    up.start("run-2");
+    state.onLookup = (answer) => held.push(answer);
+    up.wake("run-2");
     up.yields("run-2", "Waiting for step two.");
-    up.start("run-3");
+    up.wake("run-3");
     up.final("run-3", "both steps done");
-    await vi.waitFor(() => expect(held).toHaveLength(2));
-    held[0]!();
-    await vi.waitFor(() => expect(job.yieldedRunIds).toEqual(["run-1", "run-2"]));
+    await vi.waitFor(() => expect(held).toHaveLength(1));
+    await settle();
     expect(job.status).toBe("running");
 
-    held[1]!();
+    state.onLookup = undefined;
+    held[0]!();
     await vi.waitFor(() => expect(job.status).toBe("completed"));
-    expect(job.summary).toBe("both steps done");
+    expect(job.yieldedRunIds).toEqual(["run-1", "run-2"]);
+    expect(job).toMatchObject({ summary: "both steps done", terminalReason: "live-final" });
   });
 
   it("discards a watchdog round that was reading when the turn yielded", async () => {
@@ -378,47 +366,87 @@ describe("a yielded turn", () => {
     expect(job.status).toBe("running");
   });
 
-  it("follows the task to its new run when that starts during a cancel", async () => {
+  it("follows the task to a run that is resuming it when the cancel arrives", async () => {
     const { up, job, sessions, aborts, state } = await yieldedJob();
-    state.onAbort = async (runId) => {
-      if (runId !== "run-1") return true;
-      up.start("run-2");
-      await vi.waitFor(() => expect(job.parentRunId).toBe("run-2"));
-      return false;
-    };
-    await sessions.requestCancel(job.jobId);
+    state.onAbort = (runId) => runId === "run-2";
+    up.wake("run-2");
+    const cancel = sessions.requestCancel(job.jobId);
+    await settle();
+    // Nothing places the new run yet, so the session must not be handed on.
+    expect(job.status).toBe("running");
+    expect(sessions.submitTask({ task: "x", sessionKey: job.sessionKey }).status).toBe("error");
+
+    up.persist("run-2", "On it.");
+    up.tool("run-2", "exec", { command: "sleep 60" });
+    await cancel;
     expect(aborts.map((a) => a.runId)).toEqual(["run-1", "run-2"]);
     expect(job.status).toBe("cancelled");
   });
 
-  it("recovers only a continuation's text from the transcript", async () => {
-    const { up, gateway, job, saved } = await yieldedJob();
+  it("recovers only a finished continuation's text from the transcript", async () => {
+    const f = await fixture();
+    const { up, gateway, state } = f;
+    // An older command's wake, from before this task.
+    up.wake("old-wake");
+    up.persist("old-wake", "an older answer");
+    const job = f.sessions.submitTask({ task: "do the thing" });
+    await vi.waitFor(() => expect(job.parentRunId).toBe("run-1"));
+    up.yields("run-1", PROGRESS);
     // Survives a restart: recovery is what a reloaded job runs.
-    expect(saved.at(-1)).toMatchObject([{ yieldedRunIds: ["run-1"] }]);
-    const recover = () =>
+    await vi.waitFor(() =>
+      expect(f.saved.at(-1)).toMatchObject([{ parentRunId: "run-1", yieldedRunIds: ["run-1"] }]),
+    );
+    const recover = (runId = "run-1") =>
       gateway.pollTranscriptForFinalText(job.sessionKey, {
         attempts: 3,
         intervalMs: 5,
         stableThreshold: 2,
+        runId,
         yieldedRunIds: job.yieldedRunIds,
       });
     expect(await recover()).toBe("");
+    up.wake("run-2");
     up.persist("run-2", "the real answer");
     up.prompt("other-run", "unrelated question");
     up.persist("other-run", "unrelated answer");
+    up.wake("later-wake");
+    up.persist("later-wake", "a later command's answer");
     expect(await recover()).toBe("the real answer");
+    expect(await recover("run-2")).toBe("the real answer");
+    state.active = true;
+    expect(await recover()).toBe("");
+
+    // A long session can push the yield itself out of the page.
+    state.active = false;
+    f.history.splice(0, f.history.findIndex((row) => row.content[0]!.text === PROGRESS) + 2);
+    expect(await recover()).toBe("");
+    expect(await recover("run-2")).toBe("the real answer");
+  });
+
+  it("finds the answer in the transcript when its live frames were lost", async () => {
+    const { up, job } = await yieldedJob();
+    up.wake("run-2");
+    up.persist("run-2", "the real answer");
+    await vi.waitFor(() => expect(job.status).toBe("completed"), 3_000);
+    expect(job).toMatchObject({
+      summary: "the real answer",
+      terminalReason: "reconciled-transcript-match",
+    });
   });
 
   it("keeps a held `message` reply when streamed text overflows the hold", async () => {
     const { up, job, state } = await yieldedJob();
+    state.active = true;
     let place: (() => void) | undefined;
-    state.lookup = (_runId, answer) => (place = () => answer(true));
-    up.start("run-2");
+    state.onLookup = (answer) => (place = answer);
+    up.wake("run-2");
+    up.persist("run-2", "");
     up.tool("run-2", "message", { action: "send", message: "the full report" });
     for (let i = 0; i < 520; i++) up.streamed("run-2", `Sent ${i}`);
     up.final("run-2", "Sent.");
     await vi.waitFor(() => expect(place).toBeDefined());
     await settle();
+    state.onLookup = undefined;
     place!();
     await vi.waitFor(() => expect(job.status).toBe("completed"));
     expect(job.summary).toBe("the full report");

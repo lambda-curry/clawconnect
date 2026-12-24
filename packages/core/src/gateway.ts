@@ -158,12 +158,12 @@ interface Frame {
  */
 const MAX_PRE_RUNID_FRAMES = 500;
 
-/** The most run ids one `chat.history` receipt query accepts. */
-const MAX_RECEIPT_RUN_IDS = 50;
-
-/** Backoff for placing a run that appeared while a turn was paused. */
+/**
+ * A run that ended during a pause is looked up again while its transcript rows
+ * may still be landing: 0.5s doubling, about 30s in all, then it is dropped.
+ */
 const PLACEMENT_RETRY_MS = 500;
-const PLACEMENT_RETRY_MAX_MS = 30_000;
+const PLACEMENT_MAX_RETRIES = 6;
 
 interface ChatEventPayload {
   runId: string;
@@ -330,12 +330,6 @@ export function trailingAssistantText(messages: unknown[]): string {
   return "";
 }
 
-type TranscriptRow = {
-  role?: unknown;
-  idempotencyKey?: unknown;
-  __openclaw?: { runId?: unknown };
-};
-
 /** A frame that only carries text a later frame of the same run repeats in full. */
 function isStreamedTextFrame(frame: Frame): boolean {
   const payload = frame.payload as { state?: unknown; stream?: unknown } | undefined;
@@ -343,9 +337,48 @@ function isStreamedTextFrame(frame: Frame): boolean {
 }
 
 /** The run that wrote a transcript row; "" when the row does not say. */
-function transcriptRunId(row: TranscriptRow): string {
-  const runId = row?.__openclaw?.runId;
+function transcriptRunId(row: unknown): string {
+  const runId = (row as { __openclaw?: { runId?: unknown } } | null)?.__openclaw?.runId;
   return typeof runId === "string" ? runId : "";
+}
+
+/**
+ * The runs that wrote to the transcript after a task's last yield, in order,
+ * each with whether it resumes that task. Undefined when the rows do not reach
+ * back to the yield, because an older wake could then pass for this one.
+ *
+ * OpenClaw marks the first row of a turn it started itself with what woke it.
+ * A finished background command or child session is what a yield waits for; a
+ * caller's turn, a scheduled one and a heartbeat carry no such source. One wake
+ * uses up the pause, unless that run yields again. The mark does not say WHOSE
+ * command finished, so once another caller has yielded too, none is claimed.
+ */
+export function runsAfterYield(
+  rows: readonly unknown[],
+  yieldedRunIds: readonly string[],
+): Map<string, boolean> | undefined {
+  const lastYield = rows.findLastIndex((row) => yieldedRunIds.includes(transcriptRunId(row)));
+  if (lastYield < 0) return undefined;
+  const runs = new Map<string, boolean>();
+  let pausedBy: "us" | "nobody" | "several" = "us";
+  for (const row of rows.slice(lastYield + 1)) {
+    const id = transcriptRunId(row);
+    if (!id) continue;
+    const { toolName, isError, __openclaw: meta } = row as {
+      toolName?: unknown;
+      isError?: unknown;
+      __openclaw: { continuation?: { source?: unknown } };
+    };
+    const source = meta.continuation?.source;
+    if (!runs.has(id)) {
+      const ours = pausedBy === "us" && (source === "exec" || source === "subagent");
+      runs.set(id, ours);
+      if (ours) pausedBy = "nobody";
+    }
+    if (toolName === "sessions_yield" && isError !== true)
+      pausedBy = runs.get(id) && pausedBy === "nobody" ? "us" : "several";
+  }
+  return runs;
 }
 
 /**
@@ -1215,7 +1248,7 @@ export class OpenClawGateway {
    *
    * `yieldedRunIds` scopes the answer for a task that paused: its own earlier
    * text is progress, and other callers may have used the session since, so
-   * only a run that continues it may supply `trailingText`.
+   * only a finished run that continues it may supply `trailingText`.
    */
   private async readTranscriptSample(
     sessionKey: string,
@@ -1229,18 +1262,23 @@ export class OpenClawGateway {
     try {
       const res = (await this.sendRpc(
         "chat.history",
-        { sessionKey, limit: yieldedRunIds.length > 0 ? 100 : 20, maxChars: 200_000 },
+        { sessionKey, limit: yieldedRunIds.length > 0 ? 200 : 20, maxChars: 200_000 },
         20_000,
       )) as { messages?: unknown; sessionInfo?: unknown };
       const messages = Array.isArray(res?.messages) ? res.messages : [];
+      const upstream = classifyUpstreamRun(res?.sessionInfo, runId);
+      let answerRows = messages;
+      if (yieldedRunIds.length > 0) {
+        // A current run that has not yielded was already placed live.
+        const placed = runId !== undefined && !yieldedRunIds.includes(runId);
+        const runs = placed ? new Map([[runId, true]]) : runsAfterYield(messages, yieldedRunIds);
+        answerRows =
+          upstream === "active" ? [] : messages.filter((row) => runs?.get(transcriptRunId(row)));
+      }
       return {
         snapshotKey: transcriptSnapshotKey(messages),
-        trailingText: trailingAssistantText(
-          yieldedRunIds.length > 0
-            ? await this.continuationRows(sessionKey, messages, yieldedRunIds)
-            : messages,
-        ),
-        upstream: classifyUpstreamRun(res?.sessionInfo, runId),
+        trailingText: trailingAssistantText(answerRows),
+        upstream,
       };
     } catch (err) {
       logDebug("[openclaw-gateway] transcript read failed:", (err as Error).message);
@@ -1325,10 +1363,10 @@ export class OpenClawGateway {
    */
   private async fetchTranscriptFinalText(
     sessionKey: string,
-    yieldedRunIds: readonly string[],
+    run: { runId?: string; yieldedRunIds: readonly string[] },
   ): Promise<string> {
     return this.pollTranscriptForFinalText(sessionKey, {
-      yieldedRunIds,
+      ...run,
       attempts: 8,
       intervalMs: 700,
       // Require 2 consecutive polls with the same transcript tail before
@@ -1516,71 +1554,6 @@ export class OpenClawGateway {
   }
 
   /**
-   * Which of these runs did a caller submit? `false` means OpenClaw started the
-   * run itself, which is how it resumes a yielded turn; `undefined` means the
-   * answer is not known yet, and is never a reason to guess.
-   *
-   * OpenClaw records a submitted prompt before dispatching its run, so for a
-   * run that has started, no input receipt is conclusive. A receipt alone is
-   * not: child-session wakes have one too, but their prompt is hidden from
-   * history while a caller's is visible under `<runId>:user`.
-   */
-  private async callerSubmitted(
-    sessionKey: string,
-    runIds: readonly string[],
-    yieldedRunIds: readonly string[],
-    sessionId?: string,
-  ): Promise<Map<string, boolean | undefined>> {
-    const verdicts = new Map<string, boolean | undefined>();
-    if (runIds.length === 0) return verdicts;
-    try {
-      const res = (await this.sendRpc(
-        "chat.history",
-        { sessionKey, limit: 200, maxChars: 1_000, inputRunIds: runIds },
-        20_000,
-      )) as { messages?: unknown; inputReceipts?: unknown; hasMore?: unknown; sessionId?: unknown };
-      if (!Array.isArray(res?.inputReceipts)) return verdicts;
-      // Receipts belong to the session's current incarnation only.
-      if (sessionId !== undefined && res.sessionId !== sessionId) return verdicts;
-      const rows = (Array.isArray(res.messages) ? res.messages : []) as TranscriptRow[];
-      const receipts = new Map(
-        (res.inputReceipts as Array<{ runId?: string; state?: string }>).map((r) => [
-          r.runId,
-          r.state,
-        ]),
-      );
-      const coversPause =
-        res.hasMore === false || rows.some((row) => yieldedRunIds.includes(transcriptRunId(row)));
-      for (const id of runIds) {
-        if (!receipts.has(id)) verdicts.set(id, false);
-        else if (rows.some((r) => r.role === "user" && r.idempotencyKey === `${id}:user`))
-          verdicts.set(id, true);
-        else if (receipts.get(id) === "consumed" && coversPause) verdicts.set(id, false);
-      }
-    } catch (err) {
-      logDebug("[openclaw-gateway] input receipt read failed:", (err as Error).message);
-    }
-    return verdicts;
-  }
-
-  /** The transcript rows written by runs that continue a yielded task. */
-  private async continuationRows(
-    sessionKey: string,
-    messages: unknown[],
-    yieldedRunIds: readonly string[],
-  ): Promise<unknown[]> {
-    const rows = messages as TranscriptRow[];
-    const others = new Set(rows.map(transcriptRunId));
-    for (const id of ["", ...yieldedRunIds]) others.delete(id);
-    const submitted = await this.callerSubmitted(
-      sessionKey,
-      [...others].slice(-MAX_RECEIPT_RUN_IDS),
-      yieldedRunIds,
-    );
-    return rows.filter((row) => submitted.get(transcriptRunId(row)) === false);
-  }
-
-  /**
    * Send a message to a session and wait for the final response.
    * Returns the text of the assistant reply.
    *
@@ -1605,7 +1578,7 @@ export class OpenClawGateway {
    * session. The call stays pending, reports `onYield`, and adopts that run
    * (reported through `onRunId` again), so its final, error or abort settles
    * the call exactly as the first run's would. A run some other caller started
-   * on the session meanwhile is never adopted — see callerSubmitted. The wait
+   * on the session meanwhile is never adopted — see runsAfterYield. The wait
    * stays inside `timeoutMs`.
    *
    * `signal` ends the observation: aborting it detaches every listener this
@@ -1820,7 +1793,7 @@ export class OpenClawGateway {
               // before falling through to the generic "no response" sentinel.
               logDebug("[openclaw-gateway] no live final text — trying transcript fallback");
               cleanup(false);
-              this.fetchTranscriptFinalText(sessionKey, yieldedRunIds).then(
+              this.fetchTranscriptFinalText(sessionKey, { runId, yieldedRunIds }).then(
                 (transcriptText) => resolve(transcriptText || NO_SUMMARY_SENTINEL),
                 () => resolve(NO_SUMMARY_SENTINEL),
               );
@@ -1847,62 +1820,80 @@ export class OpenClawGateway {
 
       let paused = false;
       const yieldedRunIds: string[] = [];
-      // Runs that started on this session during a pause, in start order, with
-      // their frames held until we know whose they are.
-      const candidates = new Map<string, { frames: Frame[]; ours: boolean }>();
-      const foreignRuns = new Set<string>();
+      // Runs seen on this session during a pause, in order of appearance, with
+      // their frames held until the transcript says whose they are.
+      type Candidate = { frames: Frame[]; ours: boolean; ended: boolean; retries: number };
+      const candidates = new Map<string, Candidate>();
+      let placing: "idle" | "reading" | "read-again" = "idle";
 
       const holdCandidateFrame = (frame: Frame) => {
         const payload = frame.payload as
           | {
               runId?: string;
               sessionKey?: string;
-              sessionId?: string;
+              state?: string;
               stream?: string;
-              data?: Record<string, unknown>;
             }
           | undefined;
         const id = payload?.runId;
-        if (!id || payload.sessionKey !== sessionKey) return;
-        const held = candidates.get(id);
-        if (held) {
-          held.frames.push(frame);
-          if (held.frames.length > MAX_PRE_RUNID_FRAMES) {
-            // Streamed text is cumulative, so a dropped piece costs nothing; a
-            // tool call or a terminal frame can be the answer itself.
-            const streamed = held.frames.findIndex(isStreamedTextFrame);
-            held.frames.splice(Math.max(streamed, 0), 1);
-          }
-          return;
+        if (!id || payload.sessionKey !== sessionKey || yieldedRunIds.includes(id)) return;
+        let held = candidates.get(id);
+        if (!held) {
+          held = { frames: [], ours: false, ended: false, retries: 0 };
+          candidates.set(id, held);
         }
-        // Only a run's own start makes it a candidate. A submission that is
-        // still being admitted, or was refused, has no start and no receipt.
-        if (payload.stream !== "lifecycle" || payload.data?.phase !== "start") return;
-        if (yieldedRunIds.includes(id) || foreignRuns.has(id)) return;
-        candidates.set(id, { frames: [frame], ours: false });
-        void place(id, payload.sessionId, PLACEMENT_RETRY_MS);
+        held.frames.push(frame);
+        if (held.frames.length > MAX_PRE_RUNID_FRAMES) {
+          // Streamed text is cumulative, so a dropped piece costs nothing; a
+          // tool call or a terminal frame can be the answer itself.
+          held.frames.splice(Math.max(held.frames.findIndex(isStreamedTextFrame), 0), 1);
+        }
+        if (payload.state === "final" || payload.state === "error" || payload.state === "aborted")
+          held.ended = true;
+        // By its first tool call or its end, a run has rows to be placed by.
+        if (held.ended || payload.stream === "tool") void placeCandidates();
       };
 
-      /** Unknown stays local to the candidate: it is retried, never guessed. */
-      const place = async (id: string, sessionId: string | undefined, retryMs: number) => {
-        const submitted = (
-          await this.callerSubmitted(sessionKey, [id], yieldedRunIds, sessionId)
-        ).get(id);
-        const candidate = candidates.get(id);
-        if (settled || !candidate) return;
-        if (submitted === undefined) {
-          setTimeout(() => {
-            if (!settled) void place(id, sessionId, Math.min(retryMs * 2, PLACEMENT_RETRY_MAX_MS));
-          }, retryMs).unref?.();
+      /** One read places every candidate it can; the rest stay held, never guessed. */
+      const placeCandidates = async (): Promise<void> => {
+        if (placing !== "idle") {
+          placing = "read-again";
           return;
         }
-        if (submitted) {
-          foreignRuns.add(id);
-          candidates.delete(id);
-          return;
+        placing = "reading";
+        let runs: Map<string, boolean> | undefined;
+        try {
+          const res = (await this.sendRpc(
+            "chat.history",
+            { sessionKey, limit: 200, maxChars: 1_000 },
+            20_000,
+          )) as { messages?: unknown };
+          runs = runsAfterYield(Array.isArray(res?.messages) ? res.messages : [], yieldedRunIds);
+        } catch (err) {
+          logDebug("[openclaw-gateway] continuation lookup failed:", (err as Error).message);
         }
-        candidate.ours = true;
+        const readAgain = (placing as string) === "read-again";
+        placing = "idle";
+        if (settled) return;
+        for (const [id, candidate] of candidates) {
+          const ours = runs?.get(id);
+          if (ours) candidate.ours = true;
+          else if (ours === false) candidates.delete(id);
+        }
         adoptContinuation();
+        if (settled) return;
+        if (readAgain) return placeCandidates();
+        let retries = PLACEMENT_MAX_RETRIES;
+        for (const [id, candidate] of candidates) {
+          if (candidate.ours || !candidate.ended) continue;
+          if (candidate.retries >= PLACEMENT_MAX_RETRIES) candidates.delete(id);
+          else retries = Math.min(retries, candidate.retries++);
+        }
+        if (retries < PLACEMENT_MAX_RETRIES) {
+          setTimeout(() => {
+            if (!settled) void placeCandidates();
+          }, PLACEMENT_RETRY_MS * 2 ** retries).unref?.();
+        }
       };
 
       const adoptContinuation = () => {
