@@ -488,6 +488,12 @@ export type Job = {
    * corresponds to.
    */
   parentRunId?: string;
+  /**
+   * Runs of this job that ended paused on background work. Their text is
+   * progress, never the answer, and while `parentRunId` is one of them no run
+   * is executing this job. Persisted, so recovery after a restart knows too.
+   */
+  yieldedRunIds?: string[];
   /** See ResultSource. Written only by setOutcome. */
   resultSource?: ResultSource;
   /** Short diagnostic code for why the job went terminal. Written only by setOutcome. */
