@@ -357,87 +357,67 @@ function isYieldRow(row: Record<string, unknown>): boolean {
   return row.toolName === "sessions_yield" && toolResultJson(row).status === "yielded";
 }
 
-/** What `sessions.processes.list` says about when a background command ran. */
-type BackgroundCommand = { startedAt: number; endedAt?: number };
-
 /**
- * Follows a paused task through the transcript: which later runs resume it, and
- * which run, if any, holds its answer. `taskRunIds` are the runs already known
- * to be the task's.
+ * Follows a paused task through a session's stored rows: which later runs
+ * resume it, and which run holds its answer. `taskRunIds` are the runs already
+ * known to be the task's.
  *
- * Other callers share the session, so a run is claimed only on evidence that
- * the task's own work woke it:
- *
- * - A finished child session: the wake opens with OpenClaw's receipt for a
- *   child the task spawned.
- * - A finished command: OpenClaw marks the wake, and every command that ended
- *   between the task's start and the wake was started during one of the task's
- *   runs. A session executes one run at a time, so the start time says whose a
- *   command is. Without a command list (`undefined`) the run stays unplaced.
- *
- * One wake uses up the pause, unless the run it started yields again.
+ * Other callers share the session, so a run is claimed only when the input that
+ * woke it says the task's own work did. A finished command's wake names the run
+ * that started the command; a finished child's names the child. One wake uses
+ * up the pause, unless the run it started yields again.
  */
 export function followYieldedTask(
   rows: readonly unknown[],
   taskRunIds: readonly string[],
   yieldedRunIds: readonly string[],
-  commands: readonly BackgroundCommand[] | undefined,
-): { runs: Map<string, boolean | undefined>; answeredBy?: string } {
-  const runs = new Map<string, boolean | undefined>();
-  const spans = new Map<string, { from: number; to: number }>();
+): { runs: Map<string, boolean>; yielded: boolean; answeredBy?: string } {
+  const runs = new Map<string, boolean>();
   const children = new Set<unknown>();
   let current: string | undefined;
   let paused = false;
+  let yielded = yieldedRunIds.length > 0;
+  // Whether every input since the last run's rows was a wake of the task's own.
+  let wokenByTask: boolean | undefined;
 
-  const ownCommandWoke = (row: Record<string, unknown>): boolean | undefined => {
-    const { continuation } = row.__openclaw as { continuation?: { source?: unknown } };
-    // Input another session forwarded can inherit the mark of a silent wake.
-    if (continuation?.source !== "exec" || row.provenance) return false;
-    const own = [...spans.values()];
-    const ended = commands?.filter(
-      ({ endedAt }) => endedAt! >= own[0]!.from && endedAt! <= Number(row.timestamp),
-    );
-    return (
-      ended &&
-      ended.length > 0 &&
-      ended.every(({ startedAt }) =>
-        own.some(({ from, to }) => startedAt >= from && startedAt <= to),
-      )
-    );
+  const place = (id: string) => {
+    if (!runs.has(id)) runs.set(id, taskRunIds.includes(id) || (paused && wokenByTask === true));
+    wokenByTask = undefined;
+    if (!runs.get(id) || current === id) return;
+    current = id;
+    paused = false;
   };
-
-  const ownChildWoke = (row: Record<string, unknown>): boolean =>
-    Array.isArray(row.subagentCompletions) &&
-    row.subagentCompletions.some(
-      (child: { runId?: unknown }) => Boolean(child?.runId) && children.has(child.runId),
-    );
 
   for (const value of rows) {
     const row = (value ?? {}) as Record<string, unknown>;
-    // A visible prompt names the run it started, which is therefore a caller's.
-    const prompted =
-      row.role === "user" && /^(.+):user$/.exec(String(row.idempotencyKey ?? ""))?.[1];
-    if (prompted) runs.set(prompted, taskRunIds.includes(prompted));
+    const meta = (row.__openclaw ?? {}) as Record<string, unknown>;
+    if (row.role === "user") {
+      // Input added to a run already under way starts none.
+      if (meta.steerTargetRunId) continue;
+      const cause = (row.provenance ?? {}) as Record<string, unknown>;
+      const finished = Array.isArray(meta.subagentCompletions) ? meta.subagentCompletions : [];
+      const own =
+        (cause.sourceTool === "exec" && runs.get(String(cause.runId)) === true) ||
+        finished.some((child: { runId?: unknown }) => children.has(child?.runId));
+      wokenByTask = own && wokenByTask !== false;
+      const starts = /^(.+):user$/.exec(String(row.idempotencyKey ?? ""))?.[1];
+      if (starts) place(starts);
+      continue;
+    }
     const id = transcriptRunId(row);
     if (!id) continue;
-    if (!runs.has(id)) {
-      const resumes = () => ownChildWoke(row) || ownCommandWoke(row);
-      runs.set(id, taskRunIds.includes(id) || (paused && resumes()));
+    place(id);
+    if (current !== id) continue;
+    if (row.toolName === "sessions_spawn") {
+      const child = toolResultJson(row).runId;
+      if (child) children.add(child);
     }
-    if (!runs.get(id)) continue;
-    const sameRun = current === id;
-    current = id;
-    const at = Number(row.timestamp);
-    spans.set(id, { from: spans.get(id)?.from ?? at, to: at });
-    if (row.toolName === "sessions_spawn") children.add(toolResultJson(row).runId);
     // A yield ends the run once its batch of tool calls is done, so any other
     // later row of the same run means it went on.
-    paused =
-      yieldedRunIds.includes(id) ||
-      isYieldRow(row) ||
-      (sameRun && paused && row.role === "toolResult");
+    if (isYieldRow(row)) paused = yielded = true;
+    else if (row.role !== "toolResult") paused = yieldedRunIds.includes(id);
   }
-  return { runs, answeredBy: paused ? undefined : current };
+  return { runs, yielded, answeredBy: paused ? undefined : current };
 }
 
 /**
@@ -1319,34 +1299,24 @@ export class OpenClawGateway {
     upstream: RunObservation["upstream"];
   } | null> {
     try {
-      const read = async (limit: number) => {
-        const res = (await this.sendRpc(
-          "chat.history",
-          { sessionKey, limit, maxChars: 200_000 },
-          20_000,
-        )) as { messages?: unknown; sessionInfo?: unknown };
-        return { ...res, messages: Array.isArray(res?.messages) ? res.messages : [] };
-      };
-      const isOurs = (row: unknown) => transcriptRunId(row) === runId;
-      let res = await read(yieldedRunIds.length > 0 ? 1_000 : 20);
-      // The page ends in another run's rows: ours may have yielded before it began.
-      const last = res.messages.findLast((row) => transcriptRunId(row));
-      if (yieldedRunIds.length === 0 && runId && last && !isOurs(last)) res = await read(1_000);
-      const { messages } = res;
-      const upstream = classifyUpstreamRun(res.sessionInfo, runId);
+      const res = (await this.sendRpc(
+        "chat.history",
+        { sessionKey, limit: yieldedRunIds.length > 0 ? 200 : 20, maxChars: 200_000 },
+        20_000,
+      )) as { messages?: unknown; sessionInfo?: unknown };
+      const messages = Array.isArray(res?.messages) ? res.messages : [];
+      const upstream = classifyUpstreamRun(res?.sessionInfo, runId);
       let answerRows = messages;
-      // The yield itself may be known only from here, if its live frame was lost.
-      if (yieldedRunIds.length > 0 || messages.some((row) => isOurs(row) && isYieldRow(row))) {
-        const task = followYieldedTask(
-          messages,
-          runId ? [...yieldedRunIds, runId] : yieldedRunIds,
-          yieldedRunIds,
-          await this.listBackgroundCommands(sessionKey),
-        );
-        const answeredBy = upstream === "active" ? undefined : task.answeredBy;
-        answerRows = answeredBy
-          ? messages.filter((row) => transcriptRunId(row) === answeredBy)
-          : [];
+      // Another run wrote last: ours may have yielded without its live frame reaching us.
+      const last = transcriptRunId(messages.findLast((row) => transcriptRunId(row)));
+      if (yieldedRunIds.length > 0 || (runId && last && last !== runId)) {
+        const task = await this.followTask(sessionKey, runId, yieldedRunIds).catch(() => undefined);
+        if (yieldedRunIds.length > 0 || task?.yielded) {
+          const answeredBy = upstream === "active" ? undefined : task?.answeredBy;
+          answerRows = answeredBy
+            ? messages.filter((row) => transcriptRunId(row) === answeredBy)
+            : [];
+        }
       }
       return {
         snapshotKey: transcriptSnapshotKey(messages),
@@ -1359,36 +1329,24 @@ export class OpenClawGateway {
     }
   }
 
-  /** Where a task that paused has got to — see followYieldedTask. */
-  async followTask(sessionKey: string, runId: string, yieldedRunIds: readonly string[]) {
-    const res = (await this.sendRpc(
-      "chat.history",
-      { sessionKey, limit: 1_000, maxChars: 4_000 },
-      20_000,
-    )) as { messages?: unknown };
+  /**
+   * Where a task that paused has got to — see followYieldedTask. Reads
+   * `sessions.get`, because `chat.history` leaves out the inputs that wake a run.
+   */
+  async followTask(
+    sessionKey: string,
+    runId: string | undefined,
+    yieldedRunIds: readonly string[],
+    timeoutMs = 20_000,
+  ) {
+    const res = (await this.sendRpc("sessions.get", { key: sessionKey, limit: 500 }, timeoutMs)) as
+      | { messages?: unknown }
+      | undefined;
     return followYieldedTask(
       Array.isArray(res?.messages) ? res.messages : [],
-      [...yieldedRunIds, runId],
+      runId ? [...yieldedRunIds, runId] : yieldedRunIds,
       yieldedRunIds,
-      // Read last, so it holds every command that ended before the rows above were written.
-      await this.listBackgroundCommands(sessionKey),
     );
-  }
-
-  /** Undefined when the list is unavailable or incomplete, so nothing is inferred from a gap. */
-  private async listBackgroundCommands(
-    sessionKey: string,
-  ): Promise<BackgroundCommand[] | undefined> {
-    try {
-      const res = (await this.sendRpc("sessions.processes.list", { key: sessionKey }, 20_000)) as {
-        processes?: BackgroundCommand[];
-        truncated?: boolean;
-      };
-      return res.truncated === false ? res.processes : undefined;
-    } catch (err) {
-      logDebug("[openclaw-gateway] background command list failed:", (err as Error).message);
-      return undefined;
-    }
   }
 
   /**
@@ -1968,9 +1926,9 @@ export class OpenClawGateway {
           return;
         }
         placing = "reading";
-        let runs: Map<string, boolean | undefined> | undefined;
+        let runs: Map<string, boolean> | undefined;
         try {
-          ({ runs } = await this.followTask(sessionKey, runId!, yieldedRunIds));
+          ({ runs } = await this.followTask(sessionKey, runId, yieldedRunIds));
         } catch (err) {
           logDebug("[openclaw-gateway] continuation lookup failed:", (err as Error).message);
         }

@@ -2018,7 +2018,7 @@ export class SessionManager {
       const deadline = Date.now() + CANCEL_RESUME_GRACE_MS;
       while (job.status === "running" && isAwaitingContinuation(job) && Date.now() < deadline) {
         const next = await this.gateway
-          .followTask(job.sessionKey, runId!, job.yieldedRunIds!)
+          .followTask(job.sessionKey, runId, job.yieldedRunIds!, deadline - Date.now())
           .then((task) => task.answeredBy)
           .catch(() => undefined);
         if (next && job.parentRunId === runId) job.parentRunId = next;
