@@ -406,6 +406,14 @@ export class ObservationStoppedError extends Error {
   }
 }
 
+/** Upstream stopped the run, as opposed to the run failing. */
+export class RunAbortedError extends Error {
+  constructor() {
+    super("OpenClaw task aborted");
+    this.name = "RunAbortedError";
+  }
+}
+
 /**
  * `instanceof` alone would miss an error crossing a module-instance boundary
  * (two copies of this module in one process, structured-cloned rejections),

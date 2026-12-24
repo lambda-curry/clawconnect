@@ -8,6 +8,7 @@ import {
   NO_SUMMARY_SENTINEL,
   ObservationStoppedError,
   ParentObservationTimeoutError,
+  RunAbortedError,
   type GatewayConfig,
   type GatewayEvent,
   type TranscriptTransportUpdate,
@@ -335,6 +336,9 @@ function isStreamedTextFrame(frame: Frame): boolean {
   const payload = frame.payload as { state?: unknown; stream?: unknown } | undefined;
   return payload?.state === "delta" || payload?.stream === "assistant";
 }
+
+/** Receives a transcript row's progress events, and the run that wrote it ("" if unnamed). */
+type TranscriptEventSink = (entry: GatewayEvent, runId: string) => void;
 
 /** The run that wrote a transcript row; "" when the row does not say. */
 function transcriptRunId(row: unknown): string {
@@ -888,7 +892,7 @@ export class OpenClawGateway {
    */
   private async startTranscriptWatch(
     sessionKey: string,
-    onEvent: ((entry: GatewayEvent) => void) | undefined,
+    onEvent: TranscriptEventSink | undefined,
     onState: ((update: TranscriptTransportUpdate) => void) | undefined,
     resumeAfterSequence?: number,
   ): Promise<() => void> {
@@ -936,7 +940,8 @@ export class OpenClawGateway {
       if (sequence === undefined && seenIds.has(legacyKey(id))) return;
       if (sequence === undefined) rememberLegacyId(id);
       if (sequence !== undefined) lastSeenSequence = Math.max(lastSeenSequence, sequence);
-      for (const event of transcriptMessageEvents(message)) onEvent?.(event);
+      const runId = transcriptRunId(message);
+      for (const event of transcriptMessageEvents(message)) onEvent?.(event, runId);
     };
 
     const replay = async (baseline: boolean) => {
@@ -1213,7 +1218,7 @@ export class OpenClawGateway {
   resumeTranscript(
     sessionKey: string,
     resumeAfterSequence: number | undefined,
-    onEvent: ((entry: GatewayEvent) => void) | undefined,
+    onEvent: TranscriptEventSink | undefined,
     onState: ((update: TranscriptTransportUpdate) => void) | undefined,
   ): Promise<void> {
     return this.startTranscriptWatch(sessionKey, onEvent, onState, resumeAfterSequence).then(
@@ -1674,12 +1679,17 @@ export class OpenClawGateway {
       );
     }
 
+    let onTranscriptEvent: TranscriptEventSink = (entry) => onEvent?.(entry);
     let stopThisTranscriptWatch: () => void;
     if (options.liveOnly) {
       onTranscriptState?.({ upstream: "connected", transcript: "detached" });
       stopThisTranscriptWatch = () => {};
     } else {
-      stopThisTranscriptWatch = await this.startTranscriptWatch(sessionKey, onEvent, onTranscriptState);
+      stopThisTranscriptWatch = await this.startTranscriptWatch(
+        sessionKey,
+        (entry, id) => onTranscriptEvent(entry, id),
+        onTranscriptState,
+      );
     }
 
     const idempotencyKey = randomUUID();
@@ -1873,7 +1883,7 @@ export class OpenClawGateway {
           }
         } else if (payload.state === "aborted") {
           cleanup();
-          reject(new Error("OpenClaw task aborted"));
+          reject(new RunAbortedError());
         } else if (payload.state === "error") {
           cleanup();
           reject(new Error(payload.errorMessage ?? "OpenClaw task error"));
@@ -1887,7 +1897,22 @@ export class OpenClawGateway {
           );
         } else if (frame.event === "chat") {
           handleChatEvent(frame.payload as ChatEventPayload);
+        } else if (frame.event === "transcript") {
+          onEvent?.((frame.payload as { entry: GatewayEvent }).entry);
         }
+      };
+
+      // Other callers' turns share the session once this task pauses, so their
+      // rows are left out. A candidate's wait with its frames until it is placed.
+      onTranscriptEvent = (entry, id) => {
+        if (yieldedRunIds.length === 0 || id === runId || yieldedRunIds.includes(id))
+          onEvent?.(entry);
+        else if (candidates.has(id))
+          holdCandidateFrame({
+            type: "event",
+            event: "transcript",
+            payload: { runId: id, sessionKey, entry },
+          });
       };
 
       let paused = false;
@@ -1957,9 +1982,12 @@ export class OpenClawGateway {
           else retries = Math.min(retries, candidate.retries++);
         }
         if (retries < PLACEMENT_MAX_RETRIES) {
-          setTimeout(() => {
-            if (!settled) void placeCandidates();
-          }, PLACEMENT_RETRY_MS * 2 ** retries).unref?.();
+          setTimeout(
+            () => {
+              if (!settled) void placeCandidates();
+            },
+            PLACEMENT_RETRY_MS * 2 ** retries,
+          ).unref?.();
         }
       };
 

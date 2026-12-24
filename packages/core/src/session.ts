@@ -28,6 +28,7 @@ import { projectLogWindow } from "./log-projection.ts";
 import { appendJobLog, logHead, readJobLogLimits, trimJobLogs } from "./job-logs.ts";
 import {
   NO_SUMMARY_SENTINEL,
+  RunAbortedError,
   isParentObservationTimeout,
   type CheckMode,
   type ContinuationState,
@@ -659,8 +660,11 @@ export class SessionManager {
       void this.gateway.resumeTranscript?.(
         pj.sessionKey,
         pj.lastSeenSequence,
-        (event) => {
+        (event, runId) => {
           if (job.status !== "running") return;
+          // A paused task shares its session with other callers' turns.
+          const paused = job.yieldedRunIds?.length;
+          if (paused && runId !== job.parentRunId && !job.yieldedRunIds?.includes(runId)) return;
           job.lastEventAt = Date.now();
           this.noteLiveActivity(job.jobId, event);
           this.pushLog(job, {
@@ -1892,9 +1896,9 @@ export class SessionManager {
             return;
           }
           const message = err instanceof Error ? err.message : String(err);
-          // Someone asked for this. The upstream abort arrives here looking
-          // exactly like a failure, so the request is what distinguishes them.
-          if (this.cancelRequested.delete(jobId)) {
+          // Someone asked for this stop. A run that failed on its own while the
+          // request was out was not stopped by it, and reports its error.
+          if (this.cancelRequested.delete(jobId) && err instanceof RunAbortedError) {
             this.finishCancellation(job, true);
             return;
           }
@@ -2011,20 +2015,23 @@ export class SessionManager {
    * restart no live observer is left to report it.
    */
   private async abortCurrentRun(job: Job): Promise<{ aborted: boolean }> {
+    let deadline: number | undefined;
     for (;;) {
       const runId = job.parentRunId;
       const result = await this.gateway.abort(job.sessionKey, runId);
       if (result.aborted) return result;
-      const deadline = Date.now() + CANCEL_RESUME_GRACE_MS;
+      deadline ??= Date.now() + CANCEL_RESUME_GRACE_MS;
       while (job.status === "running" && isAwaitingContinuation(job) && Date.now() < deadline) {
         const next = await this.gateway
           .followTask(job.sessionKey, runId, job.yieldedRunIds!, deadline - Date.now())
           .then((task) => task.answeredBy)
           .catch(() => undefined);
-        if (next && job.parentRunId === runId && Date.now() < deadline) job.parentRunId = next;
+        if (next && job.parentRunId === runId) job.parentRunId = next;
         else await new Promise((r) => setTimeout(r, 500));
       }
       if (job.status !== "running" || job.parentRunId === runId) return result;
+      if (Date.now() >= deadline)
+        throw new Error(`the agent resumed this task as run ${job.parentRunId}, still running.`);
     }
   }
 

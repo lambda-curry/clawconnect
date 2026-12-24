@@ -52,7 +52,9 @@ async function fixture() {
   let sessionKey = "";
   let sends = 0;
   const event = (name: string, payload: Record<string, unknown>) =>
-    socket?.send(JSON.stringify({ type: "event", event: name, payload: { sessionKey, ...payload } }));
+    socket?.send(
+      JSON.stringify({ type: "event", event: name, payload: { sessionKey, ...payload } }),
+    );
 
   wss.on("connection", (s) => {
     socket = s;
@@ -105,7 +107,13 @@ async function fixture() {
       }),
     /** An input OpenClaw adds itself; chat history leaves it out. */
     input: (provenance: Record<string, unknown>, rest: Partial<Row> = {}) =>
-      history.push({ role: "user", content: text("internal"), display: false, provenance, ...rest }),
+      history.push({
+        role: "user",
+        content: text("internal"),
+        display: false,
+        provenance,
+        ...rest,
+      }),
     /** A command that `startedBy` left running ends, and OpenClaw starts `runId` with its result. */
     wake: (runId: string, startedBy = "run-1") => {
       up.input({ kind: "internal_system", sourceTool: "exec", runId: startedBy });
@@ -135,8 +143,14 @@ async function fixture() {
       event("agent", { runId, stream: "lifecycle", data: { phase: "start" } }),
     tool: (runId: string, name: string, args: Record<string, unknown>) =>
       event("agent", { runId, stream: "tool", data: { phase: "start", name, args } }),
-    toolDone: (toolName: string) =>
-      event("session.message", { messageSeq: 1, message: { role: "toolResult", toolName } }),
+    /** A row reaching the transcript subscription, as opposed to a later read. */
+    pushed: (runId: string, message: Record<string, unknown>) =>
+      event("session.message", { message: { ...message, __openclaw: { runId } } }),
+    wrote: (runId: string, body: string, path: string) =>
+      up.pushed(runId, {
+        role: "assistant",
+        content: [...text(body), { type: "toolCall", name: "write", arguments: { path } }],
+      }),
     streamed: (runId: string, body: string) =>
       event("agent", { runId, stream: "assistant", data: { text: body } }),
     delta: (runId: string, body: string) =>
@@ -149,7 +163,12 @@ async function fixture() {
       up.liveFinal(runId, body);
     },
     liveFinal: (runId: string, body: string) =>
-      event("chat", { runId, state: "final", stopReason: "stop", message: { content: text(body) } }),
+      event("chat", {
+        runId,
+        state: "final",
+        stopReason: "stop",
+        message: { content: text(body) },
+      }),
     yieldCall: (runId: string, status = "yielded") =>
       up.row(runId, {
         role: "toolResult",
@@ -194,7 +213,9 @@ async function fixture() {
 
 const settle = (ms = 60) => new Promise((r) => setTimeout(r, ms));
 
-async function yieldedJob(options?: Parameters<InstanceType<typeof SessionManager>["submitTask"]>[1]) {
+async function yieldedJob(
+  options?: Parameters<InstanceType<typeof SessionManager>["submitTask"]>[1],
+) {
   const f = await fixture();
   const job = f.sessions.submitTask({ task: "do the thing" }, options);
   await vi.waitFor(() => expect(job.parentRunId).toBe("run-1"));
@@ -248,6 +269,41 @@ describe("a yielded turn", () => {
     up.final("run-2", "the real answer");
     await vi.waitFor(() => expect(job.status).toBe("completed"));
     expect(job.summary).toBe("the real answer");
+  });
+
+  it("keeps other callers' activity out of its own log and artifacts", async () => {
+    const { up, job } = await yieldedJob();
+    up.prompt("other-run", "unrelated question");
+    up.start("other-run");
+    up.wrote("other-run", "Their progress", "theirs.txt");
+    up.final("other-run", "unrelated answer");
+    up.wake("run-2");
+    // Written before anything says whose run this is, so held until that is known.
+    up.wrote("run-2", "Our progress", "ours.txt");
+    await settle();
+    up.persist("run-2", "Our progress");
+    up.tool("run-2", "exec", { command: "sleep 60" });
+    await vi.waitFor(() => expect(job.parentRunId).toBe("run-2"));
+    up.wrote("other-run", "Their late progress", "theirs-late.txt");
+    up.final("run-2", "the real answer");
+    await vi.waitFor(() => expect(job.status).toBe("completed"));
+    const log = job.logs.map((entry) => entry.text);
+    expect(log).toContain("Our progress");
+    expect(log.filter((line) => line.startsWith("Their"))).toEqual([]);
+    expect(job.artifacts.filesChanged).toEqual(["ours.txt"]);
+  });
+
+  it("keeps other callers' activity out after a restart", async () => {
+    const f = await yieldedJob();
+    const stored = structuredClone(f.saved.at(-1)!);
+    f.sessions.close();
+    const reloaded = new SessionManager(f.gateway, "main", { load: () => stored, save: () => {} });
+    cleanups.push(() => reloaded.close());
+    await settle();
+    f.up.wrote("other-run", "Their progress", "theirs.txt");
+    f.up.wrote("run-1", "Our progress", "ours.txt");
+    const job = reloaded.getJob(f.job.jobId)!;
+    await vi.waitFor(() => expect(job.artifacts.filesChanged).toEqual(["ours.txt"]));
   });
 
   it("publishes a live-only completion once, for the real answer", async () => {
@@ -433,7 +489,7 @@ describe("a yielded turn", () => {
     up.persist("run-2", "");
     up.tool("run-2", "exec", { command: "sleep 60" });
     await vi.waitFor(() => expect(job.parentRunId).toBe("run-2"));
-    up.toolDone("exec");
+    up.pushed("run-2", { role: "toolResult", toolName: "exec" });
     up.persist("run-2", "Waiting for step two.");
     up.yieldCall("run-2");
     await settle(300);
@@ -588,6 +644,52 @@ describe("a yielded turn", () => {
     await sessions.requestCancel(job.jobId);
     expect(aborts.map((a) => a.runId)).toEqual(["run-1"]);
     expect(job.terminalReason).toBe("cancellation-not-confirmed");
+    expect(job.error).toContain("resumed this task as run run-2");
+  });
+
+  it("does not follow a live adoption that lands after the cancel's deadline", async () => {
+    const { up, job, sessions, aborts, state, gateway } = await yieldedJob();
+    state.active = true;
+    state.onAbort = () => false;
+    const followTask = gateway.followTask.bind(gateway);
+    const now = Date.now;
+    let held = false;
+    vi.spyOn(gateway, "followTask").mockImplementation(async (...args) => {
+      const task = await followTask(...args);
+      // Only the cancel's own lookup, the first one, is held up.
+      if (held) return task;
+      held = true;
+      up.wake("run-2");
+      up.persist("run-2", "On it.");
+      vi.spyOn(Date, "now").mockImplementation(() => now() + 11_000);
+      up.tool("run-2", "exec", { command: "sleep 60" });
+      await vi.waitFor(() => expect(job.parentRunId).toBe("run-2"));
+      return task;
+    });
+    cleanups.push(() => void vi.restoreAllMocks());
+    await sessions.requestCancel(job.jobId);
+    expect(aborts.map((a) => a.runId)).toEqual(["run-1"]);
+    expect(job.terminalReason).toBe("cancellation-not-confirmed");
+    expect(job.error).toContain("resumed this task as run run-2");
+  });
+
+  it("reports a continuation's own failure during a cancel, not a confirmed stop", async () => {
+    const { up, job, sessions, aborts, state } = await yieldedJob();
+    state.onAbort = () => false;
+    const cancel = sessions.requestCancel(job.jobId);
+    await vi.waitFor(() => expect(aborts).toHaveLength(1));
+    // Hold the cancel's search, so the live error is what ends the task.
+    const answers: Array<() => void> = [];
+    state.onLookup = (answer) => void answers.push(answer);
+    up.wake("run-2");
+    up.persist("run-2", "");
+    up.error("run-2", "model unavailable");
+    await vi.waitFor(() => expect(answers.length).toBeGreaterThan(0));
+    state.onLookup = undefined;
+    answers.forEach((answer) => answer());
+    await cancel;
+    expect(job).toMatchObject({ status: "error", terminalReason: "chat-error" });
+    expect(job.error).toContain("model unavailable");
   });
 
   it("does not take another caller's answer when its own yield was never reported", async () => {
