@@ -164,6 +164,8 @@ interface ChatEventPayload {
   state: "delta" | "final" | "aborted" | "error";
   message?: { content: Array<{ type: string; text?: string; thinking?: string }> };
   errorMessage?: string;
+  /** On a `final`: the run ended paused on background work, and a later run on this session carries on. */
+  yielded?: boolean;
 }
 
 type SessionMessagePayload = {
@@ -1460,6 +1462,32 @@ export class OpenClawGateway {
   }
 
   /**
+   * Did a caller's own prompt start this run? OpenClaw persists every submitted
+   * prompt under `<runId>:user`; the run it starts itself to resume a yielded
+   * turn has no such visible row. Undefined when the read failed or did not
+   * reach back past the run's own rows, where a missing prompt proves nothing.
+   */
+  private async runHasOwnPrompt(sessionKey: string, runId: string): Promise<boolean | undefined> {
+    try {
+      const res = (await this.sendRpc(
+        "chat.history",
+        { sessionKey, limit: 200, maxChars: 1_000 },
+        20_000,
+      )) as { messages?: unknown };
+      const rows = (Array.isArray(res?.messages) ? res.messages : []) as Array<{
+        role?: unknown;
+        idempotencyKey?: unknown;
+        __openclaw?: { runId?: unknown };
+      }>;
+      if (rows.some((m) => m.role === "user" && m.idempotencyKey === `${runId}:user`)) return true;
+      return rows.length > 0 && rows[0]?.__openclaw?.runId !== runId ? false : undefined;
+    } catch (err) {
+      logDebug("[openclaw-gateway] continuation check failed:", (err as Error).message);
+      return undefined;
+    }
+  }
+
+  /**
    * Send a message to a session and wait for the final response.
    * Returns the text of the assistant reply.
    *
@@ -1479,6 +1507,14 @@ export class OpenClawGateway {
    * assistant stream, or `message` tool args held so far, which are partial
    * by construction — and never reads `chat.history` for the text.
    *
+   * A final marked `yielded` is a pause, not an answer: the agent parked the
+   * turn on background work and OpenClaw resumes it as a NEW run on the same
+   * session. The call stays pending, reports `onYield`, and adopts that run
+   * (reported through `onRunId` again), so its final, error or abort settles
+   * the call exactly as the first run's would. A run some other caller started
+   * on the session meanwhile is never adopted — see runHasOwnPrompt. The wait
+   * stays inside `timeoutMs`.
+   *
    * `signal` ends the observation: aborting it detaches every listener this
    * call registered and rejects with ObservationStoppedError. The caller
    * aborts once the job is terminal by other means (a confirmed cancel), so
@@ -1491,7 +1527,7 @@ export class OpenClawGateway {
     onEvent?: (entry: GatewayEvent) => void,
     onRunId?: (runId: string) => void,
     onTranscriptState?: (update: TranscriptTransportUpdate) => void,
-    options: { liveOnly?: boolean; signal?: AbortSignal } = {},
+    options: { liveOnly?: boolean; signal?: AbortSignal; onYield?: () => void } = {},
   ): Promise<string> {
     try {
       await this.connect();
@@ -1646,6 +1682,10 @@ export class OpenClawGateway {
         if (payload.state === "delta") {
           const text = extractText(payload.message?.content ?? []);
           if (text) accumulated = text; // each delta is cumulative, not incremental
+        } else if (payload.state === "final" && payload.yielded === true) {
+          paused = true;
+          logDebug(`[openclaw-gateway] run ${runId} yielded — waiting for its continuation`);
+          options.onYield?.();
         } else if (payload.state === "final") {
           const blocks = payload.message?.content ?? [];
           logDebug(
@@ -1711,6 +1751,53 @@ export class OpenClawGateway {
         }
       };
 
+      let paused = false;
+      // Runs already placed: our own, and those another caller started.
+      const placedRuns = new Set<string>();
+      const heldFrames = new Map<string, Frame[]>();
+
+      const considerContinuation = (frame: Frame) => {
+        const payload = frame.payload as
+          | { runId?: string; sessionKey?: string; state?: string }
+          | undefined;
+        const candidate = payload?.runId;
+        if (!candidate || payload.sessionKey !== sessionKey || placedRuns.has(candidate)) return;
+        const held = heldFrames.get(candidate);
+        if (held) {
+          held.push(frame);
+          // Oldest first: the frame that matters most is the terminal one.
+          if (held.length > MAX_PRE_RUNID_FRAMES) held.shift();
+          return;
+        }
+        // `status` frames announce a submission before its prompt is durable.
+        if (payload.state === "status") return;
+        heldFrames.set(candidate, [frame]);
+        void this.runHasOwnPrompt(sessionKey, candidate).then((hasOwnPrompt) => {
+          const frames = heldFrames.get(candidate);
+          if (settled || !paused || !frames) return;
+          if (hasOwnPrompt === undefined) {
+            // Never guess whose answer this is; the durable path takes over.
+            cleanup(false);
+            resolve(NO_SUMMARY_SENTINEL);
+            return;
+          }
+          placedRuns.add(candidate);
+          heldFrames.delete(candidate);
+          if (hasOwnPrompt) return;
+          logDebug(`[openclaw-gateway] run ${candidate} continues yielded run ${runId}`);
+          paused = false;
+          heldFrames.clear();
+          accumulated = "";
+          agentStreamText = "";
+          messageToolReply = "";
+          runId = candidate;
+          onRunId?.(candidate);
+          for (const heldFrame of frames) route(heldFrame);
+        });
+      };
+
+      const route = (frame: Frame) => (paused ? considerContinuation(frame) : dispatch(frame));
+
       // Before the runId is known there is nothing to correlate on, so hold
       // the frames instead of discarding them. The buffer is fed by ALL
       // socket traffic, including other sessions' busy runs, so it is
@@ -1754,9 +1841,7 @@ export class OpenClawGateway {
           buffer(frame);
           return;
         }
-        handleAgentEvent(
-          frame.payload as { runId?: string; stream?: string; data?: Record<string, unknown> },
-        );
+        route(frame);
       });
 
       this.subscribers.set(subId, (frame) => {
@@ -1765,7 +1850,7 @@ export class OpenClawGateway {
           buffer(frame);
           return;
         }
-        handleChatEvent(frame.payload as ChatEventPayload);
+        route(frame);
       });
 
       if (options.signal?.aborted) {
@@ -1783,6 +1868,7 @@ export class OpenClawGateway {
             return;
           }
           runId = id;
+          placedRuns.add(id);
           // Hand the correlation key to the caller before replaying anything,
           // so a reconciliation racing this dispatch can already name the run.
           onRunId?.(id);
@@ -1796,7 +1882,7 @@ export class OpenClawGateway {
                 `evicted ${evictedFrames} over-cap frame(s))`,
             );
           }
-          for (const frame of replay) dispatch(frame);
+          for (const frame of replay) route(frame);
         },
         (err: Error) => {
           cleanup();

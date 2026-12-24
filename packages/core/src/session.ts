@@ -452,6 +452,11 @@ export class SessionManager {
        * positive evidence that silence does NOT mean the run is over.
        */
       outstandingTools: number;
+      /**
+       * The run yielded and its continuation has not started. Until it does, any
+       * text landing in the transcript belongs to some other caller's turn.
+       */
+      awaitingContinuation: boolean;
       /** Trailing assistant text from the previous quiet round; a repeat of it is what promotes a run to `completed`. */
       candidateText: string;
       /** Transcript snapshot key from the previous quiet round, for detecting progress BETWEEN rounds. */
@@ -1673,6 +1678,8 @@ export class SessionManager {
           // upstreamRunIds map, which is cleared on clearReconciler) so a
           // restart doesn't lose which upstream run this job corresponds to.
           job.parentRunId = runId;
+          const reconciler = this.reconcilers.get(jobId);
+          if (reconciler) reconciler.awaitingContinuation = false;
           this.persistActiveJobs();
           logDebug(`[job ${jobId.slice(0, 8)}] upstream runId ${runId}`);
         },
@@ -1720,7 +1727,21 @@ export class SessionManager {
             });
           }
         },
-        liveOnly ? { liveOnly: true, signal: observation.signal } : { signal: observation.signal },
+        {
+          ...(liveOnly ? { liveOnly: true } : {}),
+          signal: observation.signal,
+          onYield: () => {
+            if (job.status !== "running") return;
+            const reconciler = this.reconcilers.get(jobId);
+            if (reconciler) reconciler.awaitingContinuation = true;
+            job.lastEventAt = Date.now();
+            this.pushLog(job, {
+              ts: Date.now(),
+              type: "lifecycle",
+              text: "The agent paused this turn to wait for background work — still running.",
+            });
+          },
+        },
       )
       .then(
         (reply) => {
@@ -2015,6 +2036,7 @@ export class SessionManager {
       rounds: 0,
       activityGeneration: 0,
       outstandingTools: 0,
+      awaitingContinuation: false,
       candidateText: "",
       snapshotKey: "",
     });
@@ -2164,10 +2186,15 @@ export class SessionManager {
     // summary AND release the session guard out from under live work.
     // Nothing upstream can tell us more than we already know, so this
     // doesn't even spend the transcript read.
-    if (owner.outstandingTools > 0) {
+    // A yielded turn waiting for its continuation is the same case: the wait
+    // explains the silence, and nothing in the transcript is its answer yet.
+    if (owner.outstandingTools > 0 || owner.awaitingContinuation) {
       logDebug(
         `[job ${job.jobId}] quiet for ${Math.round(quietSinceMs / 1000)}s but ` +
-          `${owner.outstandingTools} tool call(s) still in flight — not reconciling`,
+          (owner.awaitingContinuation
+            ? "waiting for a yielded turn to continue"
+            : `${owner.outstandingTools} tool call(s) still in flight`) +
+          " — not reconciling",
       );
       this.scheduleReconcile(job, RECONCILE_QUIET_MS);
       return;
