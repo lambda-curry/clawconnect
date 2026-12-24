@@ -2006,8 +2006,9 @@ export class SessionManager {
   /**
    * Abort whichever run is executing this job. A yielded job can change runs
    * while the abort is out, and "nothing to stop" about the run it left says
-   * nothing about the one resuming it — which may have started and not been
-   * placed yet, so a paused job gets a bounded wait for that before it counts.
+   * nothing about the one resuming it. So a paused job gets a bounded search
+   * for that run before the answer counts; it is looked up here because after a
+   * restart no live observer is left to report it.
    */
   private async abortCurrentRun(job: Job): Promise<{ aborted: boolean }> {
     for (;;) {
@@ -2016,7 +2017,12 @@ export class SessionManager {
       if (result.aborted) return result;
       const deadline = Date.now() + CANCEL_RESUME_GRACE_MS;
       while (job.status === "running" && isAwaitingContinuation(job) && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 100));
+        const next = await this.gateway
+          .followTask(job.sessionKey, runId!, job.yieldedRunIds!)
+          .then((task) => task.answeredBy)
+          .catch(() => undefined);
+        if (next && job.parentRunId === runId) job.parentRunId = next;
+        else await new Promise((r) => setTimeout(r, 500));
       }
       if (job.status !== "running" || job.parentRunId === runId) return result;
     }

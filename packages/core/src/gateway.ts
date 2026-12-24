@@ -425,12 +425,17 @@ export function followYieldedTask(
       runs.set(id, taskRunIds.includes(id) || (paused && resumes()));
     }
     if (!runs.get(id)) continue;
+    const sameRun = current === id;
     current = id;
     const at = Number(row.timestamp);
     spans.set(id, { from: spans.get(id)?.from ?? at, to: at });
     if (row.toolName === "sessions_spawn") children.add(toolResultJson(row).runId);
-    // A yield ends the run, so a later row of the same run means it went on.
-    paused = yieldedRunIds.includes(id) || isYieldRow(row);
+    // A yield ends the run once its batch of tool calls is done, so any other
+    // later row of the same run means it went on.
+    paused =
+      yieldedRunIds.includes(id) ||
+      isYieldRow(row) ||
+      (sameRun && paused && row.role === "toolResult");
   }
   return { runs, answeredBy: paused ? undefined : current };
 }
@@ -1324,10 +1329,9 @@ export class OpenClawGateway {
       };
       const isOurs = (row: unknown) => transcriptRunId(row) === runId;
       let res = await read(yieldedRunIds.length > 0 ? 1_000 : 20);
-      // Only other runs' rows on a short page: ours may have yielded further back.
-      if (yieldedRunIds.length === 0 && runId && res.messages.some(transcriptRunId)) {
-        if (!res.messages.some(isOurs)) res = await read(1_000);
-      }
+      // The page ends in another run's rows: ours may have yielded before it began.
+      const last = res.messages.findLast((row) => transcriptRunId(row));
+      if (yieldedRunIds.length === 0 && runId && last && !isOurs(last)) res = await read(1_000);
       const { messages } = res;
       const upstream = classifyUpstreamRun(res.sessionInfo, runId);
       let answerRows = messages;
@@ -1353,6 +1357,22 @@ export class OpenClawGateway {
       logDebug("[openclaw-gateway] transcript read failed:", (err as Error).message);
       return null;
     }
+  }
+
+  /** Where a task that paused has got to — see followYieldedTask. */
+  async followTask(sessionKey: string, runId: string, yieldedRunIds: readonly string[]) {
+    const res = (await this.sendRpc(
+      "chat.history",
+      { sessionKey, limit: 1_000, maxChars: 4_000 },
+      20_000,
+    )) as { messages?: unknown };
+    return followYieldedTask(
+      Array.isArray(res?.messages) ? res.messages : [],
+      [...yieldedRunIds, runId],
+      yieldedRunIds,
+      // Read last, so it holds every command that ended before the rows above were written.
+      await this.listBackgroundCommands(sessionKey),
+    );
   }
 
   /** Undefined when the list is unavailable or incomplete, so nothing is inferred from a gap. */
@@ -1935,13 +1955,10 @@ export class OpenClawGateway {
           // tool call or a terminal frame can be the answer itself.
           held.frames.splice(Math.max(held.frames.findIndex(isStreamedTextFrame), 0), 1);
         }
-        const isNew = held.frames.length === 1;
-        if (payload.state === "final" || payload.state === "error" || payload.state === "aborted") {
+        if (payload.state === "final" || payload.state === "error" || payload.state === "aborted")
           held.ended = true;
-          held.retries = 0;
-        }
-        // A child's receipt opens its wake; other runs show rows by a tool call or their end.
-        if (isNew || held.ended || payload.stream === "tool") void placeCandidates();
+        // By its first tool call or its end, a run has rows to be placed by.
+        if (held.ended || payload.stream === "tool") void placeCandidates();
       };
 
       /** One read places every candidate it can; the rest stay held, never guessed. */
@@ -1953,20 +1970,7 @@ export class OpenClawGateway {
         placing = "reading";
         let runs: Map<string, boolean | undefined> | undefined;
         try {
-          const [res, commands] = await Promise.all([
-            this.sendRpc(
-              "chat.history",
-              { sessionKey, limit: 1_000, maxChars: 4_000 },
-              20_000,
-            ) as Promise<{ messages?: unknown }>,
-            this.listBackgroundCommands(sessionKey),
-          ]);
-          runs = followYieldedTask(
-            Array.isArray(res?.messages) ? res.messages : [],
-            [...yieldedRunIds, runId!],
-            yieldedRunIds,
-            commands,
-          ).runs;
+          ({ runs } = await this.followTask(sessionKey, runId!, yieldedRunIds));
         } catch (err) {
           logDebug("[openclaw-gateway] continuation lookup failed:", (err as Error).message);
         }
@@ -1983,10 +1987,9 @@ export class OpenClawGateway {
         if (readAgain) return placeCandidates();
         let retries = PLACEMENT_MAX_RETRIES;
         for (const [id, candidate] of candidates) {
-          if (candidate.ours) continue;
-          if (candidate.retries < PLACEMENT_MAX_RETRIES)
-            retries = Math.min(retries, candidate.retries++);
-          else if (candidate.ended) candidates.delete(id);
+          if (candidate.ours || !candidate.ended) continue;
+          if (candidate.retries >= PLACEMENT_MAX_RETRIES) candidates.delete(id);
+          else retries = Math.min(retries, candidate.retries++);
         }
         if (retries < PLACEMENT_MAX_RETRIES) {
           setTimeout(() => {

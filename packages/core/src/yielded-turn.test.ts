@@ -380,6 +380,29 @@ describe("a yielded turn", () => {
     expect(job.status).toBe("running");
   });
 
+  it("sees a command that ended while it was reading the transcript", async () => {
+    const f = await fixture();
+    const { up, state, commands } = f;
+    const earlier = up.background("before-us");
+    const job = f.sessions.submitTask({ task: "do the thing" });
+    await vi.waitFor(() => expect(job.parentRunId).toBe("run-1"));
+    up.yields("run-1", PROGRESS);
+    await settle();
+    commands[1]!.endedAt = up.tick();
+    let read: (() => void) | undefined;
+    state.onLookup = (answer) => (read = answer);
+    up.start("their-wake");
+    up.tool("their-wake", "exec", { command: "true" });
+    await vi.waitFor(() => expect(read).toBeDefined());
+    await settle();
+    state.onLookup = undefined;
+    up.wake("their-wake", earlier);
+    up.final("their-wake", "an earlier command's answer");
+    read!();
+    await settle(300);
+    expect(job.status).toBe("running");
+  });
+
   it("still takes its own wake after another caller yields or tries to", async () => {
     const { up, job } = await yieldedJob();
     for (const status of ["yielded", "nothing_pending"]) {
@@ -588,6 +611,21 @@ describe("a yielded turn", () => {
     expect(job.status).toBe("cancelled");
   });
 
+  it("cancels the run resuming a task that was reloaded after a restart", async () => {
+    const f = await yieldedJob();
+    const { up, aborts, state, gateway, job } = f;
+    const stored = structuredClone(f.saved.at(-1)!);
+    f.sessions.close();
+    const reloaded = new SessionManager(gateway, "main", { load: () => stored, save: () => {} });
+    cleanups.push(() => reloaded.close());
+    state.active = true;
+    state.onAbort = (runId) => runId === "run-2";
+    up.wake("run-2");
+    up.persist("run-2", "On it.");
+    expect(await reloaded.requestCancel(job.jobId)).toMatchObject({ status: "cancelled" });
+    expect(aborts.map((a) => a.runId)).toEqual(["run-1", "run-2"]);
+  });
+
   it("does not take another caller's answer when its own yield was never reported", async () => {
     const f = await fixture();
     const { up } = f;
@@ -596,6 +634,8 @@ describe("a yielded turn", () => {
     up.background("run-1");
     up.persist("run-1", PROGRESS);
     up.yieldCall("run-1");
+    // Another tool called alongside the yield reports after it.
+    up.row("run-1", { role: "toolResult", toolName: "read", content: text("done") });
     up.prompt("other-run", "unrelated question");
     for (let i = 0; i < 25; i++) up.persist("other-run", "unrelated answer");
     await settle(500);
@@ -646,6 +686,18 @@ describe("a yielded turn", () => {
     f.history.splice(0, f.history.findIndex((row) => row.content[0]!.text === PROGRESS) + 2);
     expect(await recover()).toBe("");
     expect(await recover("run-2")).toBe("the real answer");
+  });
+
+  it("recovers the answer of a run that waited in place instead of ending", async () => {
+    const f = await fixture();
+    const { up } = f;
+    const job = f.sessions.submitTask({ task: "do the thing" });
+    await vi.waitFor(() => expect(job.parentRunId).toBe("run-1"));
+    up.background("run-1");
+    up.yieldCall("run-1");
+    up.persist("run-1", "the real answer");
+    await vi.waitFor(() => expect(job.status).toBe("completed"), 3_000);
+    expect(job.summary).toBe("the real answer");
   });
 
   it("finds the answer in the transcript when its live frames were lost", async () => {
