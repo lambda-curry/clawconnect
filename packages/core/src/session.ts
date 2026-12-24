@@ -282,6 +282,9 @@ function logDebug(message: string): void {
 /** How long a cancel of a paused job waits for a run that is already resuming it. */
 const CANCEL_RESUME_GRACE_MS = 10_000;
 
+/** How long a wake can take to reach the transcript; measured at up to 1.6s. */
+const CANCEL_WAKE_GRACE_MS = 3_000;
+
 /** The job's current run yielded, and no run has continued it yet. */
 function isAwaitingContinuation(job: Job): boolean {
   return job.parentRunId !== undefined && !!job.yieldedRunIds?.includes(job.parentRunId);
@@ -2009,25 +2012,29 @@ export class SessionManager {
 
   /**
    * Abort whichever run is executing this job. A yielded job can change runs
-   * while the abort is out, and "nothing to stop" about the run it left says
-   * nothing about the one resuming it. So a paused job gets a bounded search
-   * for that run before the answer counts. The transcript is read here because
-   * the live observer can miss a yield, and is gone after a restart.
+   * while the abort is out, and what became of the run it left says nothing
+   * about the one resuming it: stopping a paused run stops only the background
+   * work it still had. So a paused job gets a bounded search for that run
+   * before the answer counts. The transcript is read here because the live
+   * observer can miss a yield, and is gone after a restart.
    */
   private async abortCurrentRun(job: Job): Promise<{ aborted: boolean }> {
     let deadline: number | undefined;
     for (;;) {
       const runId = job.parentRunId;
       const result = await this.gateway.abort(job.sessionKey, runId);
-      if (result.aborted) return result;
+      if (result.aborted && !(runId && job.yieldedRunIds?.includes(runId))) return result;
       deadline ??= Date.now() + CANCEL_RESUME_GRACE_MS;
+      // Stopped work wakes nothing, so then only a wake already on its way counts.
+      const quietBy = result.aborted ? Date.now() + CANCEL_WAKE_GRACE_MS : deadline;
+      let waking = false;
       for (
         let looked = false;
         runId &&
         job.status === "running" &&
         job.parentRunId === runId &&
         (!looked || isAwaitingContinuation(job)) &&
-        Date.now() < deadline;
+        Date.now() < (waking ? deadline : Math.min(quietBy, deadline));
         looked = true
       ) {
         if (looked) await new Promise((r) => setTimeout(r, 500));
@@ -2035,11 +2042,16 @@ export class SessionManager {
           .followTask?.(job.sessionKey, runId, job.yieldedRunIds ?? [], deadline - Date.now())
           .catch(() => undefined);
         if (job.parentRunId !== runId || !task?.yielded || task.answeredBy === runId) continue;
+        waking = task.waking;
         if (task.answeredBy) job.parentRunId = task.answeredBy;
         else if (!isAwaitingContinuation(job))
           job.yieldedRunIds = [...(job.yieldedRunIds ?? []), runId];
       }
-      if (job.status !== "running" || job.parentRunId === runId) return result;
+      if (job.status !== "running") return result;
+      if (job.parentRunId === runId) {
+        if (waking) throw new Error("the agent is resuming this task, in a run not yet known.");
+        return result;
+      }
       if (Date.now() >= deadline)
         throw new Error(`the agent resumed this task as run ${job.parentRunId}, still running.`);
     }

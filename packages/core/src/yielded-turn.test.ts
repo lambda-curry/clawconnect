@@ -667,6 +667,57 @@ describe("a yielded turn", () => {
     expect(job.status).toBe("cancelled");
   });
 
+  it("does not take the end of leftover background work for the end of the task", async () => {
+    const { up, job, sessions, aborts, state } = await yieldedJob();
+    state.active = true;
+    // One command woke the task. Aborting the paused run stops only the other.
+    state.onAbort = () => true;
+    const cancel = sessions.requestCancel(job.jobId);
+    await vi.waitFor(() => expect(aborts).toHaveLength(1));
+    up.wake("run-2");
+    // Past the wait for a wake, but the wake itself is on record.
+    await settle(3_800);
+    expect(job.status).toBe("running");
+    up.persist("run-2", "On it.");
+    await cancel;
+    expect(aborts.map((a) => a.runId)).toEqual(["run-1", "run-2"]);
+    expect(job.status).toBe("cancelled");
+  }, 10_000);
+
+  it("confirms no stop while a run it cannot name yet is resuming the task", async () => {
+    const { up, job, sessions, aborts, state, gateway } = await yieldedJob();
+    state.active = true;
+    state.onAbort = () => true;
+    up.wake("run-2");
+    const followTask = gateway.followTask.bind(gateway);
+    const now = Date.now;
+    vi.spyOn(gateway, "followTask").mockImplementation(async (...args) => {
+      const task = await followTask(...args);
+      vi.spyOn(Date, "now").mockImplementation(() => now() + 11_000);
+      return task;
+    });
+    cleanups.push(() => void vi.restoreAllMocks());
+    await sessions.requestCancel(job.jobId);
+    expect(aborts.map((a) => a.runId)).toEqual(["run-1"]);
+    expect(job.terminalReason).toBe("cancellation-not-confirmed");
+    expect(job.error).toContain("is resuming this task");
+  });
+
+  it("stops a run adopted while the abort of the one before it was out", async () => {
+    const { up, job, sessions, aborts, state } = await yieldedJob();
+    state.onAbort = async (runId) => {
+      if (runId === "run-2") return true;
+      up.wake("run-2");
+      up.persist("run-2", "On it.");
+      up.tool("run-2", "exec", { command: "sleep 60" });
+      await vi.waitFor(() => expect(job.parentRunId).toBe("run-2"));
+      return true;
+    };
+    await sessions.requestCancel(job.jobId);
+    expect(aborts.map((a) => a.runId)).toEqual(["run-1", "run-2"]);
+    expect(job.status).toBe("cancelled");
+  });
+
   it("stops no run it finds only after the cancel's deadline", async () => {
     const { up, job, sessions, aborts, state, gateway } = await yieldedJob();
     state.active = true;

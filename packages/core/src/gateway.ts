@@ -389,7 +389,7 @@ export function followYieldedTask(
   rows: readonly unknown[],
   taskRunIds: readonly string[],
   yieldedRunIds: readonly string[],
-): { runs: Map<string, boolean>; yielded: boolean; answeredBy?: string } {
+): { runs: Map<string, boolean>; yielded: boolean; waking: boolean; answeredBy?: string } {
   const runs = new Map<string, boolean>();
   const children = new Set<unknown>();
   let current: string | undefined;
@@ -435,7 +435,13 @@ export function followYieldedTask(
     if (isYieldRow(row)) paused = yielded = true;
     else if (row.role !== "toolResult") paused = yieldedRunIds.includes(id);
   }
-  return { runs, yielded, answeredBy: paused ? undefined : current };
+  return {
+    runs,
+    yielded,
+    // The task's own wake is in, but the run it starts has written nothing yet.
+    waking: paused && wokenByTask === true,
+    answeredBy: paused ? undefined : current,
+  };
 }
 
 /**
