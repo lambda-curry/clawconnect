@@ -2142,7 +2142,8 @@ export class SessionManager {
 
     const message =
       failure ??
-      `Cancellation was requested, but OpenClaw reported no active run for session ${job.sessionKey}.` +
+      `Cancellation was requested, but OpenClaw reported no active run for session ${job.sessionKey}` +
+        `${job.parentRunId ? ` (checked run ${job.parentRunId})` : ""}.` +
         (isAwaitingContinuation(job)
           ? " The agent had paused this task to wait for background work, and may still resume it."
           : "");

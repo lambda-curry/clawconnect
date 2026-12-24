@@ -12,8 +12,9 @@ import { WebSocketServer, type WebSocket as ServerSocket } from "ws";
  * Runs the real gateway client and SessionManager against a WebSocket fixture
  * whose frames follow a live capture: the yielded run's `final` carries
  * `yielded: true` with progress text, and the continuation is a new run. A run
- * another caller submits is an ordinary turn; the turn OpenClaw starts itself
- * has its first transcript row marked with what woke it.
+ * another caller submits is an ordinary turn. The turn a finished command wakes
+ * has its first transcript row marked, and `sessions.processes.list` says when
+ * that command ran; a child session's wake names the child in its run id.
  *
  * HOME moves before the import: the gateway writes its device identity there.
  * The quiet watchdog is sped up so a test can outlast it.
@@ -41,11 +42,16 @@ async function fixture() {
   const history: Row[] = [];
   const aborts: Array<Record<string, unknown>> = [];
   const wokenBy = new Map<string, string>();
+  const commands: Array<{ startedAt: number; endedAt?: number }> = [];
+  let clock = 0;
   const state = {
     /** Intercepts a lookup of whose runs these are, or a read of the answer text. */
     onLookup: undefined as undefined | ((answer: (ok?: boolean) => void) => void),
     onRead: undefined as undefined | ((answer: (ok?: boolean) => void) => void),
     active: false,
+    /** How often `sessions.processes.list` still fails, and whether it is cut short. */
+    listFailures: 0,
+    truncated: false,
     onAbort: undefined as undefined | ((runId: unknown) => Promise<boolean> | boolean),
   };
   let socket: ServerSocket | undefined;
@@ -71,8 +77,12 @@ async function fixture() {
           ok
             ? reply(true, { messages: history, sessionInfo: { hasActiveRun: state.active } })
             : reply(false, { message: "unavailable" });
-        const intercept = f.params.maxChars === 1_000 ? state.onLookup : state.onRead;
+        const intercept = f.params.maxChars === 4_000 ? state.onLookup : state.onRead;
         return intercept ? intercept(answer) : answer();
+      }
+      if (f.method === "sessions.processes.list") {
+        if (state.listFailures-- > 0) return reply(false, { message: "unavailable" });
+        return reply(true, { processes: commands, truncated: state.truncated });
       }
       if (f.method === "chat.abort") {
         aborts.push(f.params);
@@ -90,6 +100,7 @@ async function fixture() {
 
   /** What OpenClaw does, one call per observable step. */
   const up = {
+    tick: () => ++clock,
     prompt: (runId: string, body: string) =>
       history.push({
         role: "user",
@@ -97,15 +108,35 @@ async function fixture() {
         provenance: { kind: "external_user" },
         idempotencyKey: `${runId}:user`,
       }),
-    /** OpenClaw starts a run itself; `source` is what it says woke it. */
-    wake: (runId: string, source = "exec") => {
+    /** A run starts a command in the background; it stays running. */
+    background: (runId: string) => {
+      up.persist(runId, "");
+      const command: (typeof commands)[number] = { startedAt: ++clock };
+      commands.push(command);
+      up.row(runId, { role: "toolResult", toolName: "exec", content: text("still running") });
+      return command;
+    },
+    /** A command ends (by default the oldest still running) and OpenClaw resumes the session. */
+    wake: (runId: string, command = commands.find((c) => !c.endedAt)) => {
+      if (command) command.endedAt = ++clock;
+      up.wakeMarked(runId, "exec");
+    },
+    wakeMarked: (runId: string, source: string) => {
       wokenBy.set(runId, source);
       up.start(runId);
     },
+    spawn: (runId: string, childRunId: string) =>
+      up.row(runId, {
+        role: "toolResult",
+        toolName: "sessions_spawn",
+        content: text(JSON.stringify({ status: "accepted", runId: childRunId })),
+      }),
     start: (runId: string) =>
       event("agent", { runId, stream: "lifecycle", data: { phase: "start" } }),
     tool: (runId: string, name: string, args: Record<string, unknown>) =>
       event("agent", { runId, stream: "tool", data: { phase: "start", name, args } }),
+    toolDone: (toolName: string) =>
+      event("session.message", { messageSeq: ++clock, message: { role: "toolResult", toolName } }),
     streamed: (runId: string, body: string) =>
       event("agent", { runId, stream: "assistant", data: { text: body } }),
     delta: (runId: string, body: string) =>
@@ -113,7 +144,7 @@ async function fixture() {
     row: (runId: string, row: Row) => {
       const source = wokenBy.get(runId);
       wokenBy.delete(runId);
-      history.push({ ...row, __openclaw: { runId, ...(source && { continuation: { source } }) } });
+      history.push({ timestamp: ++clock, ...row, __openclaw: { runId, ...(source && { continuation: { source } }) } });
     },
     persist: (runId: string, body: string) =>
       up.row(runId, { role: "assistant", content: text(body) }),
@@ -123,9 +154,17 @@ async function fixture() {
     },
     liveFinal: (runId: string, body: string) =>
       event("chat", { runId, state: "final", stopReason: "stop", message: { content: text(body) } }),
+    yieldCall: (runId: string, status = "yielded") =>
+      up.row(runId, {
+        role: "toolResult",
+        toolName: "sessions_yield",
+        content: text(JSON.stringify({ status })),
+      }),
+    /** Backgrounds a command, then yields. */
     yields: (runId: string, body: string) => {
+      up.background(runId);
       up.persist(runId, body);
-      up.row(runId, { role: "toolResult", toolName: "sessions_yield", content: text("{}") });
+      up.yieldCall(runId);
       event("agent", { runId, stream: "lifecycle", data: { phase: "end", yielded: true } });
       up.yieldedFinal(runId, body);
     },
@@ -156,7 +195,7 @@ async function fixture() {
     wss.clients.forEach((c) => c.terminate());
     await new Promise<void>((r) => wss.close(() => r()));
   });
-  return { gateway, sessions, up, aborts, state, saved, history, sends: () => sends };
+  return { gateway, sessions, up, aborts, state, saved, history, commands, sends: () => sends };
 }
 
 const settle = (ms = 60) => new Promise((r) => setTimeout(r, ms));
@@ -197,7 +236,7 @@ describe("a yielded turn", () => {
   });
 
   it("never takes an unrelated caller's turn as the answer, live or from the transcript", async () => {
-    const { up, job } = await yieldedJob();
+    const { up, job, commands } = await yieldedJob();
     up.prompt("other-run", "unrelated question");
     up.start("other-run");
     up.final("other-run", "unrelated answer");
@@ -205,7 +244,15 @@ describe("a yielded turn", () => {
     await settle(500);
     expect(job.status).toBe("running");
 
-    up.wake("run-2");
+    // A caller whose turn runs between the command's end and the wake it causes.
+    commands[0]!.endedAt = up.tick();
+    up.prompt("next-run", "another unrelated question");
+    up.start("next-run");
+    up.final("next-run", "another unrelated answer");
+    await settle(300);
+    expect(job.status).toBe("running");
+
+    up.wakeMarked("run-2", "exec");
     up.final("run-2", "the real answer");
     await vi.waitFor(() => expect(job.status).toBe("completed"));
     expect(job.summary).toBe("the real answer");
@@ -253,10 +300,22 @@ describe("a yielded turn", () => {
     expect(job.status).toBe("cancelled");
   });
 
-  it("accepts a child session's wake", async () => {
-    const { up, job } = await yieldedJob();
-    up.wake("announce:child", "subagent");
-    up.final("announce:child", "the child's result");
+  it("accepts the wake of a child session it spawned, and no other child's", async () => {
+    const f = await fixture();
+    const { up } = f;
+    const job = f.sessions.submitTask({ task: "do the thing" });
+    await vi.waitFor(() => expect(job.parentRunId).toBe("run-1"));
+    up.spawn("run-1", "child-1");
+    up.persist("run-1", PROGRESS);
+    up.yieldCall("run-1");
+    up.yieldedFinal("run-1", PROGRESS);
+    up.wakeMarked("announce:child-9:yield-1", "subagent");
+    up.final("announce:child-9:yield-1", "someone else's child");
+    await settle();
+    expect(job.status).toBe("running");
+
+    up.wakeMarked("announce:child-1:yield-1", "subagent");
+    up.final("announce:child-1:yield-1", "the child's result");
     await vi.waitFor(() => expect(job.status).toBe("completed"));
     expect(job.summary).toBe("the child's result");
   });
@@ -268,7 +327,10 @@ describe("a yielded turn", () => {
     });
     up.start("other-ingress");
     up.final("other-ingress", "unrelated answer");
-    up.wake("restarted", "restart");
+    // Its command is no longer listed.
+    up.wakeMarked("unexplained", "exec");
+    up.final("unexplained", "some command's answer");
+    up.wakeMarked("restarted", "restart");
     up.final("restarted", "an interrupted turn, resumed");
     up.error("refused-run", "attachment too large");
     await settle();
@@ -281,15 +343,118 @@ describe("a yielded turn", () => {
     expect(job.summary).toBe("the real answer");
   });
 
-  it("claims no wake once another caller is waiting on background work too", async () => {
+  it("never takes the wake of a command another caller started", async () => {
+    const f = await fixture();
+    const { up } = f;
+    const earlier = up.background("before-us");
+    const job = f.sessions.submitTask({ task: "do the thing" });
+    await vi.waitFor(() => expect(job.parentRunId).toBe("run-1"));
+    up.yields("run-1", PROGRESS);
+    up.wake("their-wake", earlier);
+    up.final("their-wake", "an earlier command's answer");
+    await settle(300);
+    expect(job.status).toBe("running");
+
+    // Both have ended by now, so nothing says which one this wake reports.
+    up.wake("either's");
+    up.final("either's", "whose command was this");
+    await settle(300);
+    expect(job.status).toBe("running");
+  });
+
+  it("still takes its own wake after another caller yields or tries to", async () => {
     const { up, job } = await yieldedJob();
-    up.prompt("other-run", "run something slow");
-    up.start("other-run");
-    up.yields("other-run", "Running yours too.");
-    up.wake("someone's");
-    up.final("someone's", "whose command was this");
+    for (const status of ["yielded", "nothing_pending"]) {
+      up.prompt(`other-${status}`, "wait for something");
+      up.background(`other-${status}`);
+      up.yieldCall(`other-${status}`, status);
+      up.final(`other-${status}`, "Waiting on mine.");
+    }
+    up.wake("run-2");
+    up.final("run-2", "the real answer");
+    await vi.waitFor(() => expect(job.status).toBe("completed"));
+    expect(job.summary).toBe("the real answer");
+  });
+
+  it("is not paused again by a yield that had nothing to wait for", async () => {
+    const { up, job } = await yieldedJob();
+    up.background("run-1");
+    up.wake("run-2");
+    up.yieldCall("run-2", "nothing_pending");
+    up.wake("later-wake");
+    up.persist("later-wake", "not this task's answer");
+    await settle(500);
+    expect(job.status).toBe("running");
+  });
+
+  it("refuses input another session forwarded, even carrying a silent wake's mark", async () => {
+    const { up, job } = await yieldedJob();
+    up.wake("silent");
+    up.wakeMarked("forwarded", "exec");
+    up.row("forwarded", {
+      role: "assistant",
+      content: text("a question from elsewhere"),
+      provenance: { kind: "inter_session", sourceTool: "sessions_send" },
+    });
+    up.final("forwarded", "an answer for elsewhere");
+    await settle(300);
+    expect(job.status).toBe("running");
+  });
+
+  it("waits for a complete command list before placing a wake", async () => {
+    // Live-only: no watchdog to find the answer first.
+    const { up, job, state } = await yieldedJob({ liveOnly: { onCompleted: () => {} } });
+    state.listFailures = 1;
+    state.truncated = true;
+    up.wake("run-2");
+    up.final("run-2", "the real answer");
+    await settle(700);
+    expect(job.status).toBe("running");
+    state.truncated = false;
+    await vi.waitFor(() => expect(job.status).toBe("completed"), 3_000);
+    expect(job.summary).toBe("the real answer");
+  });
+
+  it("adopts a placed run when the yield before it is reported late", async () => {
+    // Live-only: no watchdog to find the answer first.
+    const { up, job, state } = await yieldedJob({ liveOnly: { onCompleted: () => {} } });
+    let place: (() => void) | undefined;
+    state.onLookup = (answer) => (place = answer);
+    up.wake("run-2");
+    up.background("run-2");
+    up.tool("run-2", "exec", { command: "sleep 60" });
+    await vi.waitFor(() => expect(place).toBeDefined());
+    up.yieldCall("run-2");
+    up.wake("run-3");
+    up.final("run-3", "both steps done");
+    await settle();
+    state.onLookup = undefined;
+    place!();
+    await vi.waitFor(() => expect(job.parentRunId).toBe("run-2"));
     await settle();
     expect(job.status).toBe("running");
+
+    up.yieldedFinal("run-2", "Waiting for step two.");
+    await vi.waitFor(() => expect(job.status).toBe("completed"));
+    expect(job.summary).toBe("both steps done");
+  });
+
+  it("recovers past a run whose own yield was never reported", async () => {
+    const { up, job } = await yieldedJob();
+    up.wake("run-2");
+    up.background("run-2");
+    up.tool("run-2", "exec", { command: "sleep 60" });
+    await vi.waitFor(() => expect(job.parentRunId).toBe("run-2"));
+    up.toolDone("exec");
+    up.persist("run-2", "Waiting for step two.");
+    up.yieldCall("run-2");
+    await settle(300);
+    expect(job.status).toBe("running");
+
+    up.wake("run-3");
+    up.persist("run-3", "both steps done");
+    await vi.waitFor(() => expect(job.status).toBe("completed"), 3_000);
+    expect(job.summary).toBe("both steps done");
   });
 
   it("adopts a run once a failed lookup succeeds", async () => {
@@ -330,7 +495,8 @@ describe("a yielded turn", () => {
   }, 10_000);
 
   it("keeps a second continuation that finishes before the first is placed", async () => {
-    const { up, job, state } = await yieldedJob();
+    // Live-only: the watchdog would find the answer in the transcript meanwhile.
+    const { up, job, state } = await yieldedJob({ liveOnly: { onCompleted: () => {} } });
     const held: Array<() => void> = [];
     state.onLookup = (answer) => held.push(answer);
     up.wake("run-2");
@@ -387,6 +553,7 @@ describe("a yielded turn", () => {
     const f = await fixture();
     const { up, gateway, state } = f;
     // An older command's wake, from before this task.
+    up.background("old-run");
     up.wake("old-wake");
     up.persist("old-wake", "an older answer");
     const job = f.sessions.submitTask({ task: "do the thing" });

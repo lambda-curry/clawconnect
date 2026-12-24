@@ -126,8 +126,9 @@ A turn the gateway marks `yielded` is not a completion: the agent paused to
 wait for background work, and the gateway will resume it as a new run. The
 task stays running, live-only or not, and publishes only when that later run
 ends. To tell the resumed run from another caller's turn on the same session,
-a live-only task checks what `chat.history` says woke the run. That decides
-only whose run it is; the result text still comes from the live run.
+a live-only task checks in `chat.history` and `sessions.processes.list` that
+its own work woke the run. That decides only whose run it is; the result text
+still comes from the live run.
 
 When the task completes, its occurrence is published only if the credential
 that submitted it is still entitled and the partition is the same one it was
