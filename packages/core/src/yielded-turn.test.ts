@@ -224,6 +224,9 @@ async function yieldedJob(
   return { ...f, job };
 }
 
+/** A live-only job has no watchdog, whose own lookups would race the ones a test controls. */
+const NO_WATCHDOG = { liveOnly: { onCompleted: () => {} } };
+
 describe("a yielded turn", () => {
   it("stays running through its progress text and delivers the continuation's answer", async () => {
     const { up, job } = await yieldedJob();
@@ -685,8 +688,7 @@ describe("a yielded turn", () => {
   }, 10_000);
 
   it("confirms no stop while a run it cannot name yet is resuming the task", async () => {
-    const { up, job, sessions, aborts, state, gateway } = await yieldedJob();
-    state.active = true;
+    const { up, job, sessions, aborts, state, gateway } = await yieldedJob(NO_WATCHDOG);
     state.onAbort = () => true;
     up.wake("run-2");
     const followTask = gateway.followTask.bind(gateway);
@@ -719,8 +721,7 @@ describe("a yielded turn", () => {
   });
 
   it("stops no run it finds only after the cancel's deadline", async () => {
-    const { up, job, sessions, aborts, state, gateway } = await yieldedJob();
-    state.active = true;
+    const { up, job, sessions, aborts, state, gateway } = await yieldedJob(NO_WATCHDOG);
     state.onAbort = () => false;
     up.wake("run-2");
     up.persist("run-2", "On it.");
@@ -740,8 +741,7 @@ describe("a yielded turn", () => {
   });
 
   it("does not follow a live adoption that lands after the cancel's deadline", async () => {
-    const { up, job, sessions, aborts, state, gateway } = await yieldedJob();
-    state.active = true;
+    const { up, job, sessions, aborts, state, gateway } = await yieldedJob(NO_WATCHDOG);
     state.onAbort = () => false;
     const followTask = gateway.followTask.bind(gateway);
     const now = Date.now;
