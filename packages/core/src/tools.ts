@@ -4,6 +4,7 @@ import {
   type BlockedDelegation,
 } from "./agent-session.ts";
 import { GatewayPool } from "./gateway-pool.ts";
+import { buildCheckTaskStructuredContent } from "./structured-content.ts";
 import { recordTelemetry } from "./telemetry.ts";
 import type {
   CheckTaskOpts,
@@ -264,7 +265,13 @@ export async function checkTask(pool: GatewayPool, opts: CheckTaskOpts): Promise
 
   const snapshot = entry.sessions.buildSnapshot(job, opts.knownLogCount);
   const isTerminal = job.status !== "running";
-  const withAgent = { ...snapshot, agent: entry.agent.id };
+  const result = {
+    found: true as const,
+    snapshot: { ...snapshot, agent: entry.agent.id },
+    isTerminal,
+    isError: job.status === "error",
+    continuePolling: !isTerminal,
+  };
   recordTelemetry({
     tool: "check_task",
     jobId: job.jobId,
@@ -276,17 +283,11 @@ export async function checkTask(pool: GatewayPool, opts: CheckTaskOpts): Promise
     status: job.status,
     durationMs: Date.now() - start,
     terminalRetrieval: isTerminal,
-    payloadBytes: measurePayloadBytes(withAgent),
+    payloadBytes: measurePayloadBytes(buildCheckTaskStructuredContent(result)),
     logEventsReturned: snapshot.logs.length,
     logCursor: snapshot.logCursor,
   });
-  return {
-    found: true,
-    snapshot: withAgent,
-    isTerminal,
-    isError: job.status === "error",
-    continuePolling: !isTerminal,
-  };
+  return result;
 }
 
 /**

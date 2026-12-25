@@ -98,7 +98,7 @@ describe("buildRunTaskStructuredContent", () => {
 });
 
 describe("buildCheckTaskStructuredContent", () => {
-  it("carries the full snapshot plus isTerminal/isError, regardless of terminal state", () => {
+  it("carries status, polling fields and the summary through both phases", () => {
     const running = fixtureFoundResult({ status: "running" });
     const structuredRunning = buildCheckTaskStructuredContent(running);
     expect(structuredRunning.status).toBe("running");
@@ -119,6 +119,73 @@ describe("buildCheckTaskStructuredContent", () => {
     expect(structuredTerminal.nextAction).toBeNull();
     expect(structuredTerminal.summary).toBe("done");
   });
+
+  const artifacts = {
+    filesChanged: ["src/a.ts"],
+    commandsRun: ["pnpm test", "git status"],
+    needsHumanDecision: false,
+  };
+  const continuationState = {
+    sessionKey: "session-1",
+    lastJobId: "job-1",
+    lastSummary: "",
+    artifacts,
+  };
+
+  it("while running, drops only continuationState and the command list", () => {
+    const result = fixtureFoundResult({
+      artifacts,
+      continuationState,
+      liveness: { checkedAt: 1900, upstream: "active", producing: false },
+      parentRunId: "run-abc123",
+      lastSeenSequence: 9,
+      recovery: { reason: "no_live_final_text", startedAt: 1, idleTimeoutMs: 2, hardCapMs: 3 },
+      agentSession: {
+        id: "att-1",
+        runtime: "example-runtime",
+        handle: "thr-1",
+        attachedAt: 1,
+        status: "running",
+      },
+    });
+    const before = structuredClone(result.snapshot);
+    const { continuationState: _dropped, ...kept } = result.snapshot;
+
+    // toStrictEqual, so a field lost by accident fails here, and so would
+    // `commandsRun: []`, which reads as "no commands ran".
+    expect(buildCheckTaskStructuredContent(result)).toStrictEqual({
+      ...kept,
+      artifacts: { filesChanged: ["src/a.ts"], needsHumanDecision: false },
+      isTerminal: false,
+      isError: false,
+    });
+    // The domain result still holds both, for get_task and in-process callers.
+    expect(result.snapshot).toStrictEqual(before);
+    expect(buildGetTaskStructuredContent(result, "artifacts").artifacts).toEqual(artifacts);
+    expect(buildGetTaskStructuredContent(result, "diagnostics").diagnostics).toMatchObject({
+      continuationState,
+    });
+  });
+
+  it.each(["completed", "completed_no_summary", "error", "cancelled"] as const)(
+    "once %s, delivers the whole snapshot untouched",
+    (status) => {
+      const result = fixtureFoundResult({
+        status,
+        summary: "the answer",
+        error: "what broke",
+        errorInfo: { category: "timeout", message: "m", suggestedRecovery: "r" },
+        artifacts,
+        continuationState: { ...continuationState, recommendedNextStep: "next" },
+        nextAction: null,
+      });
+      expect(buildCheckTaskStructuredContent(result)).toStrictEqual({
+        ...result.snapshot,
+        isTerminal: true,
+        isError: status === "error",
+      });
+    },
+  );
 });
 
 describe("buildGetTaskStructuredContent", () => {

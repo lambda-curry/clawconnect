@@ -28,9 +28,26 @@ export function buildRunTaskStructuredContent(result: RunTaskResult) {
 
 type FoundCheckTaskResult = Extract<CheckTaskResult, { found: true }>;
 
-/** check_task's full structuredContent — always the whole snapshot, regardless of terminal state (the text content is what stays minimal-while-running for token savings; structuredContent is for programmatic/UI consumers who want the full picture). */
+/**
+ * check_task's structuredContent: the whole snapshot once terminal, and the
+ * snapshot minus two repeated fields while running. A caller polls a running
+ * task many times, and clients that hand structuredContent to the model pay
+ * for every repeat.
+ *
+ * - `continuationState` describes this same task until it finishes: its ids
+ *   and artifacts again, an empty summary, no next step.
+ * - `artifacts.commandsRun` resends its whole list on each poll, and stops at
+ *   the first 50 commands. `logs` shows the latest activity instead, not every
+ *   command. Omitted rather than emptied, because `[]` would claim none ran.
+ *
+ * get_task returns both at any time (detail "artifacts" / "diagnostics").
+ */
 export function buildCheckTaskStructuredContent(result: FoundCheckTaskResult) {
-  return { ...result.snapshot, isTerminal: result.isTerminal, isError: result.isError };
+  const { snapshot, isTerminal, isError } = result;
+  if (isTerminal) return { ...snapshot, isTerminal, isError };
+  const { continuationState: _continuationState, artifacts, ...rest } = snapshot;
+  const { commandsRun: _commandsRun, ...progress } = artifacts;
+  return { ...rest, artifacts: progress, isTerminal, isError };
 }
 
 export type TaskDetail =
