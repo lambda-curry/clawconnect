@@ -3,6 +3,7 @@ import {
   buildRunTaskStructuredContent,
   buildCheckTaskStructuredContent,
   buildGetTaskStructuredContent,
+  type CheckTaskStructuredContent,
 } from "./structured-content.ts";
 import type { CheckTaskResult, JobSnapshot, RunTaskResult } from "./types.ts";
 
@@ -98,7 +99,7 @@ describe("buildRunTaskStructuredContent", () => {
 });
 
 describe("buildCheckTaskStructuredContent", () => {
-  it("carries the full snapshot plus isTerminal/isError, regardless of terminal state", () => {
+  it("carries status, polling fields and the summary through both phases", () => {
     const running = fixtureFoundResult({ status: "running" });
     const structuredRunning = buildCheckTaskStructuredContent(running);
     expect(structuredRunning.status).toBe("running");
@@ -119,6 +120,96 @@ describe("buildCheckTaskStructuredContent", () => {
     expect(structuredTerminal.nextAction).toBeNull();
     expect(structuredTerminal.summary).toBe("done");
   });
+
+  const artifacts = {
+    filesChanged: ["src/a.ts"],
+    commandsRun: ["pnpm test", "git status"],
+    needsHumanDecision: false,
+  };
+  const continuationState = {
+    sessionKey: "session-1",
+    lastJobId: "job-1",
+    lastSummary: "",
+    artifacts,
+  };
+
+  it("while running, drops only its own continuationState and the command list", () => {
+    const result = fixtureFoundResult({
+      artifacts,
+      continuationState,
+      liveness: { checkedAt: 1900, upstream: "active", producing: false },
+      parentRunId: "run-abc123",
+      lastSeenSequence: 9,
+      recovery: { reason: "no_live_final_text", startedAt: 1, idleTimeoutMs: 2, hardCapMs: 3 },
+      agentSession: {
+        id: "att-1",
+        runtime: "example-runtime",
+        handle: "thr-1",
+        attachedAt: 1,
+        status: "running",
+      },
+    });
+    const before = structuredClone(result.snapshot);
+    const { continuationState: _dropped, ...kept } = result.snapshot;
+
+    // toStrictEqual, so a field lost by accident fails here, and so would
+    // `commandsRun: []`, which reads as "no commands ran".
+    expect(buildCheckTaskStructuredContent(result)).toStrictEqual({
+      ...kept,
+      artifacts: { filesChanged: ["src/a.ts"], needsHumanDecision: false },
+      isTerminal: false,
+      isError: false,
+    });
+    // The domain result still holds both, for get_task and in-process callers.
+    expect(result.snapshot).toStrictEqual(before);
+    expect(buildGetTaskStructuredContent(result, "artifacts").artifacts).toEqual(artifacts);
+    expect(buildGetTaskStructuredContent(result, "diagnostics").diagnostics).toMatchObject({
+      continuationState,
+    });
+  });
+
+  it("while running, keeps a continuationState that holds another task's answer", () => {
+    // After a restart, two tasks on one session can be recovering together.
+    // Whichever finishes first writes the session's continuation state.
+    const other = { ...continuationState, lastJobId: "job-2", lastSummary: "job-2's answer" };
+    const reply = buildCheckTaskStructuredContent(
+      fixtureFoundResult({ artifacts, continuationState: other }),
+    );
+    expect(reply.continuationState).toEqual(other);
+    expect(reply.artifacts).not.toHaveProperty("commandsRun");
+  });
+
+  it("types: status narrows the reply, and omitted fields stay readable as optional", () => {
+    const read = (reply: CheckTaskStructuredContent): number | undefined =>
+      reply.status === "completed"
+        ? reply.artifacts.commandsRun.length
+        : reply.artifacts.commandsRun?.length;
+    expect(read(buildCheckTaskStructuredContent(fixtureFoundResult({ artifacts })))).toBe(
+      undefined,
+    );
+    const done = fixtureFoundResult({ status: "completed", artifacts });
+    expect(read(buildCheckTaskStructuredContent(done))).toBe(2);
+  });
+
+  it.each(["completed", "completed_no_summary", "error", "cancelled"] as const)(
+    "once %s, delivers the whole snapshot untouched",
+    (status) => {
+      const result = fixtureFoundResult({
+        status,
+        summary: "the answer",
+        error: "what broke",
+        errorInfo: { category: "timeout", message: "m", suggestedRecovery: "r" },
+        artifacts,
+        continuationState: { ...continuationState, recommendedNextStep: "next" },
+        nextAction: null,
+      });
+      expect(buildCheckTaskStructuredContent(result)).toStrictEqual({
+        ...result.snapshot,
+        isTerminal: true,
+        isError: status === "error",
+      });
+    },
+  );
 });
 
 describe("buildGetTaskStructuredContent", () => {

@@ -111,7 +111,7 @@ export {
   buildCheckTaskStructuredContent,
   buildGetTaskStructuredContent,
 } from "./structured-content.ts";
-export type { TaskDetail } from "./structured-content.ts";
+export type { CheckTaskStructuredContent, TaskDetail } from "./structured-content.ts";
 export type {
   ArtifactProvenance,
   Artifacts,

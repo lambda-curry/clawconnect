@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { GatewayPool } from "./gateway-pool.ts";
 import { runTask, checkTask, getTask } from "./tools.ts";
+import { buildCheckTaskStructuredContent } from "./structured-content.ts";
 import { setTelemetrySink } from "./telemetry.ts";
 import type { AgentRegistry } from "./agent-registry.ts";
 import type { GatewayEvent } from "./types.ts";
@@ -120,6 +121,65 @@ describe("payload size — non-terminal running snapshot", () => {
       expect(result.found).toBe(true);
       if (!result.found) return;
       expect(byteSize(result.snapshot)).toBeLessThan(2048);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("payload size — a check_task reply does not grow with the commands already run", () => {
+  it("stays flat while running, reports its real size, and delivers every command at the end", async () => {
+    vi.useFakeTimers();
+    try {
+      const events: Array<Record<string, unknown>> = [];
+      setTelemetrySink((e) => events.push(e));
+      const pool = new GatewayPool(singleAgentRegistry());
+      const run = runTask(pool, { task: "a task with many commands" });
+      const commands: string[] = [];
+      let cursor = 0;
+      const poll = async () => {
+        const pending = checkTask(pool, {
+          jobId: run.jobId,
+          mode: "wait",
+          knownLogCount: cursor,
+          waitMs: 1_000,
+        });
+        await vi.advanceTimersByTimeAsync(1_000);
+        const result = await pending;
+        if (!result.found) throw new Error("task not found");
+        cursor = result.snapshot.logCursor;
+        const wire = buildCheckTaskStructuredContent(result);
+        expect(events.at(-1)?.payloadBytes).toBe(byteSize(wire));
+        return wire;
+      };
+
+      const sizes: number[] = [];
+      for (let round = 0; round < 4; round++) {
+        emitMany(10, (i) => {
+          const command = `run-step --round ${round} --index ${i} ${"x".repeat(80)}`;
+          commands.push(command);
+          return {
+            type: "tool",
+            text: `exec: step ${round}-${i}`,
+            toolName: "exec",
+            args: { command },
+          };
+        });
+        const wire = await poll();
+        expect(wire.status).toBe("running");
+        expect(wire.logs.at(-1)?.text).toBe(`exec: step ${round}-9`);
+        sizes.push(byteSize(wire));
+      }
+      expect(sizes[3] - sizes[0]).toBeLessThan(50);
+
+      resolveChat?.("finished");
+      const final = await poll();
+      expect(final).toMatchObject({
+        status: "completed",
+        summary: "finished",
+        artifacts: { commandsRun: commands },
+        continuationState: { lastSummary: "finished" },
+      });
     } finally {
       vi.useRealTimers();
     }

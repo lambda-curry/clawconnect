@@ -52,11 +52,12 @@ export type ProviderConfig = {
 // ── Model-facing text (stdio flavour) ───────────────────────────────────────
 
 /**
- * check_task's structuredContent IS the snapshot plus isTerminal/isError (see
+ * check_task's structuredContent is the snapshot plus isTerminal/isError (see
  * buildCheckTaskStructuredContent), so a CheckTaskResult can be reconstituted
- * from it exactly. That keeps this renderer — which the contract tests assert
- * byte-for-byte — working off the same payload every transport sends, rather
- * than needing a second channel back to the domain result.
+ * from it: exactly once terminal, and while running minus two repeated fields
+ * the running text never reads. That keeps this renderer — which the contract
+ * tests assert byte-for-byte — working off the same payload every transport
+ * sends, rather than needing a second channel back to the domain result.
  */
 function asCheckTaskResult(structuredContent: unknown): CheckTaskResult | undefined {
   if (!structuredContent || typeof structuredContent !== "object") return undefined;
@@ -83,9 +84,8 @@ export function defaultFormatCheckTask(result: CheckTaskResult): McpToolResponse
   }
 
   const { snapshot, isTerminal, isError, continuePolling } = result;
-  // structuredContent is always the full snapshot — client-neutral, shared
-  // with every other transport. Only the TEXT content stays minimal while
-  // running, to save tokens during polling.
+  // Client-neutral, shared with every other transport. The TEXT content is
+  // trimmed further while running, to save tokens during polling.
   const structuredContent = buildCheckTaskStructuredContent(result);
 
   if (!isTerminal) {

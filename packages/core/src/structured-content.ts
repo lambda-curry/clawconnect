@@ -1,4 +1,4 @@
-import type { CheckTaskResult, RunTaskResult } from "./types.ts";
+import type { Artifacts, CheckTaskResult, JobSnapshot, RunTaskResult } from "./types.ts";
 
 /**
  * Client-neutral structuredContent builders. Plain MCP (structuredContent is
@@ -28,9 +28,50 @@ export function buildRunTaskStructuredContent(result: RunTaskResult) {
 
 type FoundCheckTaskResult = Extract<CheckTaskResult, { found: true }>;
 
-/** check_task's full structuredContent — always the whole snapshot, regardless of terminal state (the text content is what stays minimal-while-running for token savings; structuredContent is for programmatic/UI consumers who want the full picture). */
-export function buildCheckTaskStructuredContent(result: FoundCheckTaskResult) {
-  return { ...result.snapshot, isTerminal: result.isTerminal, isError: result.isError };
+/** Narrows on `status` or `isTerminal`; only a running reply can lack the command list. */
+export type CheckTaskStructuredContent = { isError: boolean } & (
+  | (JobSnapshot & { status: Exclude<JobSnapshot["status"], "running">; isTerminal: true })
+  | (Omit<JobSnapshot, "status" | "artifacts"> & {
+      status: "running";
+      isTerminal: false;
+      artifacts: Omit<Artifacts, "commandsRun"> & Partial<Pick<Artifacts, "commandsRun">>;
+    })
+);
+
+/**
+ * check_task's structuredContent: the whole snapshot once terminal, and the
+ * snapshot minus two repeated fields while running. A caller polls a running
+ * task many times, and clients that hand structuredContent to the model pay
+ * for every repeat.
+ *
+ * - `continuationState`, when it describes this same task: its ids and
+ *   artifacts again, an empty summary, no next step. It belongs to the
+ *   session, so after a restart it can instead describe another task and hold
+ *   that task's answer; then it stays.
+ * - `artifacts.commandsRun` resends its whole list on each poll, and stops at
+ *   the first 50 commands. `logs` shows the latest activity instead, not every
+ *   command. Omitted rather than emptied, because `[]` would claim none ran.
+ *
+ * get_task returns what was left out (detail "artifacts" / "diagnostics").
+ */
+export function buildCheckTaskStructuredContent(
+  result: FoundCheckTaskResult,
+): CheckTaskStructuredContent {
+  const { snapshot, isError } = result;
+  const { status } = snapshot;
+  if (status !== "running") return { ...snapshot, status, isTerminal: true, isError };
+  const { continuationState, artifacts, ...rest } = snapshot;
+  const { commandsRun: _commandsRun, ...progress } = artifacts;
+  return {
+    ...rest,
+    ...(continuationState && continuationState.lastJobId !== snapshot.jobId
+      ? { continuationState }
+      : {}),
+    status,
+    artifacts: progress,
+    isTerminal: false,
+    isError,
+  };
 }
 
 export type TaskDetail =

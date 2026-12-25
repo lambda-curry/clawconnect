@@ -4,6 +4,7 @@ import {
   type BlockedDelegation,
 } from "./agent-session.ts";
 import { GatewayPool } from "./gateway-pool.ts";
+import { buildCheckTaskStructuredContent } from "./structured-content.ts";
 import { recordTelemetry } from "./telemetry.ts";
 import type {
   CheckTaskOpts,
@@ -21,10 +22,9 @@ import type {
 } from "./types.ts";
 
 /**
- * Wire-payload size estimate for telemetry only — never logged content, just
- * a byte count. Close enough to the real structuredContent size (which adds
- * `isTerminal`/`isError`, ~20 bytes) without needing to import the
- * structured-content builder here.
+ * Payload size for telemetry only — never logged content, just a byte count.
+ * check_task passes the exact structuredContent it returns; get_task passes the
+ * full snapshot, before its detail preset is applied.
  */
 function measurePayloadBytes(snapshot: unknown): number {
   return Buffer.byteLength(JSON.stringify(snapshot), "utf8");
@@ -264,7 +264,13 @@ export async function checkTask(pool: GatewayPool, opts: CheckTaskOpts): Promise
 
   const snapshot = entry.sessions.buildSnapshot(job, opts.knownLogCount);
   const isTerminal = job.status !== "running";
-  const withAgent = { ...snapshot, agent: entry.agent.id };
+  const result = {
+    found: true as const,
+    snapshot: { ...snapshot, agent: entry.agent.id },
+    isTerminal,
+    isError: job.status === "error",
+    continuePolling: !isTerminal,
+  };
   recordTelemetry({
     tool: "check_task",
     jobId: job.jobId,
@@ -276,17 +282,11 @@ export async function checkTask(pool: GatewayPool, opts: CheckTaskOpts): Promise
     status: job.status,
     durationMs: Date.now() - start,
     terminalRetrieval: isTerminal,
-    payloadBytes: measurePayloadBytes(withAgent),
+    payloadBytes: measurePayloadBytes(buildCheckTaskStructuredContent(result)),
     logEventsReturned: snapshot.logs.length,
     logCursor: snapshot.logCursor,
   });
-  return {
-    found: true,
-    snapshot: withAgent,
-    isTerminal,
-    isError: job.status === "error",
-    continuePolling: !isTerminal,
-  };
+  return result;
 }
 
 /**
