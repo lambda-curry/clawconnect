@@ -3,6 +3,7 @@ import {
   buildRunTaskStructuredContent,
   buildCheckTaskStructuredContent,
   buildGetTaskStructuredContent,
+  type CheckTaskStructuredContent,
 } from "./structured-content.ts";
 import type { CheckTaskResult, JobSnapshot, RunTaskResult } from "./types.ts";
 
@@ -132,7 +133,7 @@ describe("buildCheckTaskStructuredContent", () => {
     artifacts,
   };
 
-  it("while running, drops only continuationState and the command list", () => {
+  it("while running, drops only its own continuationState and the command list", () => {
     const result = fixtureFoundResult({
       artifacts,
       continuationState,
@@ -165,6 +166,29 @@ describe("buildCheckTaskStructuredContent", () => {
     expect(buildGetTaskStructuredContent(result, "diagnostics").diagnostics).toMatchObject({
       continuationState,
     });
+  });
+
+  it("while running, keeps a continuationState that holds another task's answer", () => {
+    // After a restart, two tasks on one session can be recovering together.
+    // Whichever finishes first writes the session's continuation state.
+    const other = { ...continuationState, lastJobId: "job-2", lastSummary: "job-2's answer" };
+    const reply = buildCheckTaskStructuredContent(
+      fixtureFoundResult({ artifacts, continuationState: other }),
+    );
+    expect(reply.continuationState).toEqual(other);
+    expect(reply.artifacts).not.toHaveProperty("commandsRun");
+  });
+
+  it("types: status narrows the reply, and omitted fields stay readable as optional", () => {
+    const read = (reply: CheckTaskStructuredContent): number | undefined =>
+      reply.status === "completed"
+        ? reply.artifacts.commandsRun.length
+        : reply.artifacts.commandsRun?.length;
+    expect(read(buildCheckTaskStructuredContent(fixtureFoundResult({ artifacts })))).toBe(
+      undefined,
+    );
+    const done = fixtureFoundResult({ status: "completed", artifacts });
+    expect(read(buildCheckTaskStructuredContent(done))).toBe(2);
   });
 
   it.each(["completed", "completed_no_summary", "error", "cancelled"] as const)(

@@ -22,10 +22,9 @@ import type {
 } from "./types.ts";
 
 /**
- * Wire-payload size estimate for telemetry only — never logged content, just
- * a byte count. Close enough to the real structuredContent size (which adds
- * `isTerminal`/`isError`, ~20 bytes) without needing to import the
- * structured-content builder here.
+ * Payload size for telemetry only — never logged content, just a byte count.
+ * check_task passes the exact structuredContent it returns; get_task passes its
+ * full snapshot, an upper estimate for the narrower detail presets.
  */
 function measurePayloadBytes(snapshot: unknown): number {
   return Buffer.byteLength(JSON.stringify(snapshot), "utf8");
