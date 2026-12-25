@@ -23,8 +23,8 @@ import type {
 
 /**
  * Payload size for telemetry only — never logged content, just a byte count.
- * check_task passes the exact structuredContent it returns; get_task passes its
- * full snapshot, an upper estimate for the narrower detail presets.
+ * check_task passes the exact structuredContent it returns; get_task passes the
+ * full snapshot, before its detail preset is applied.
  */
 function measurePayloadBytes(snapshot: unknown): number {
   return Buffer.byteLength(JSON.stringify(snapshot), "utf8");
