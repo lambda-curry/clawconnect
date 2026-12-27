@@ -773,6 +773,13 @@ export type CheckTaskOpts = {
    * clamp to the nearest bound rather than erroring.
    */
   waitMs?: number;
+  /** Optional transport-level wait bounds applied on top of env caps. */
+  waitBounds?: {
+    defaultWaitMs?: number;
+    maxWaitMs?: number;
+  };
+  /** Optional opaque transport request id for correlating task and HTTP telemetry. */
+  requestId?: string;
   /** Cancels only this wait when the requesting transport disconnects. */
   signal?: AbortSignal;
 };

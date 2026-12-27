@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vite-plus/test";
-import { SessionManager } from "./session.ts";
+import { SessionManager, resolveWaitMs } from "./session.ts";
 import type { OpenClawGateway } from "./gateway.ts";
 
 /**
@@ -108,6 +108,141 @@ describe("SessionManager.waitForJob — check_task wait semantics", () => {
       const waitC = sessions.waitForJob(jobC.jobId, 0, undefined, "wait", 999_999_999);
       await vi.advanceTimersByTimeAsync(120_000);
       expect((await waitC)?.status).toBe("running");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clamps omitted and NaN waits against CLAWCONNECT_CHECK_MAX_WAIT_MS and transport bounds", () => {
+    const prevWait = process.env.CLAWCONNECT_CHECK_WAIT_MS;
+    const prevMax = process.env.CLAWCONNECT_CHECK_MAX_WAIT_MS;
+    try {
+      delete process.env.CLAWCONNECT_CHECK_WAIT_MS;
+      process.env.CLAWCONNECT_CHECK_MAX_WAIT_MS = "15000";
+
+      expect(resolveWaitMs(undefined)).toBe(15_000);
+      expect(resolveWaitMs(Number.NaN)).toBe(15_000);
+      expect(resolveWaitMs(120_000)).toBe(15_000);
+      expect(resolveWaitMs(5_000)).toBe(5_000);
+      expect(resolveWaitMs(-50)).toBe(1_000);
+
+      // Transport bounds compose strictly with env caps: whichever ceiling is lower wins.
+      process.env.CLAWCONNECT_CHECK_MAX_WAIT_MS = "45000";
+      expect(resolveWaitMs(undefined, { defaultWaitMs: 20_000, maxWaitMs: 20_000 })).toBe(20_000);
+      expect(resolveWaitMs(45_000, { defaultWaitMs: 20_000, maxWaitMs: 20_000 })).toBe(20_000);
+      expect(resolveWaitMs(5_000, { defaultWaitMs: 20_000, maxWaitMs: 20_000 })).toBe(5_000);
+
+      process.env.CLAWCONNECT_CHECK_MAX_WAIT_MS = "10000";
+      expect(resolveWaitMs(undefined, { defaultWaitMs: 20_000, maxWaitMs: 20_000 })).toBe(10_000);
+      expect(resolveWaitMs(20_000, { defaultWaitMs: 20_000, maxWaitMs: 20_000 })).toBe(10_000);
+
+      // Subsecond caps clamp up to the 1000ms supported floor.
+      expect(resolveWaitMs(undefined, { maxWaitMs: 500 })).toBe(1_000);
+      expect(resolveWaitMs(500, { maxWaitMs: 500 })).toBe(1_000);
+    } finally {
+      if (prevWait === undefined) delete process.env.CLAWCONNECT_CHECK_WAIT_MS;
+      else process.env.CLAWCONNECT_CHECK_WAIT_MS = prevWait;
+      if (prevMax === undefined) delete process.env.CLAWCONNECT_CHECK_MAX_WAIT_MS;
+      else process.env.CLAWCONNECT_CHECK_MAX_WAIT_MS = prevMax;
+    }
+  });
+
+  it("bounds terminal lazy recovery by effectiveWaitMs and abort signal while letting recovery finish independently", async () => {
+    vi.useFakeTimers();
+    try {
+      let resolvePoll: ((value: string | undefined) => void) | undefined;
+      const gateway = {
+        chat: async () => {
+          throw new Error("initial failure");
+        },
+        pollTranscriptForFinalText: async () =>
+          await new Promise<string | undefined>((resolve) => {
+            resolvePoll = resolve;
+          }),
+        close: () => {},
+        reconcileRun: async () => ({
+          ok: true,
+          changed: true,
+          trailingText: "",
+          snapshotKey: "active",
+        }),
+      } as unknown as OpenClawGateway;
+
+      const sessions = new SessionManager(gateway);
+      const job = sessions.submitTask({ task: "slow recovery" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sessions.getJob(job.jobId)?.status).toBe("error");
+
+      // 1) Caller abort exits promptly even while pollTranscriptForFinalText is still pending.
+      const abortController = new AbortController();
+      let abortedSettled = false;
+      const abortedWait = sessions
+        .waitForJob(job.jobId, 0, undefined, "wait", 5_000, abortController.signal, {
+          defaultWaitMs: 1_000,
+          maxWaitMs: 1_000,
+        })
+        .then((res) => {
+          abortedSettled = true;
+          return res;
+        });
+      await vi.advanceTimersByTimeAsync(50);
+      expect(abortedSettled).toBe(false);
+      abortController.abort();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(abortedSettled).toBe(true);
+      expect((await abortedWait)?.status).toBe("error");
+
+      // Let the first in-flight recovery finish with nothing so cooldown can expire for the deadline test.
+      resolvePoll?.(undefined);
+      await vi.advanceTimersByTimeAsync(21_000);
+
+      // 2) Caller wait cap bounds a slow terminal recovery instead of overrunning past effectiveWaitMs.
+      let deadlineSettled = false;
+      const deadlineWait = sessions
+        .waitForJob(job.jobId, 0, undefined, "wait", 120_000, undefined, {
+          defaultWaitMs: 1_000,
+          maxWaitMs: 1_000,
+        })
+        .then((res) => {
+          deadlineSettled = true;
+          return res;
+        });
+      await vi.advanceTimersByTimeAsync(999);
+      expect(deadlineSettled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(deadlineSettled).toBe(true);
+      expect((await deadlineWait)?.status).toBe("error");
+
+      // 3) Background recovery still finishes independently and upgrades the job.
+      resolvePoll?.("recovered final answer");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sessions.getJob(job.jobId)?.status).toBe("completed");
+      expect(sessions.getJob(job.jobId)?.summary).toBe("recovered final answer");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("bounds the final poll timer to remaining time so waitForJob does not overshoot the deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      const sessions = new SessionManager(neverResolvingGateway());
+      const job = sessions.submitTask({ task: "do the thing" });
+
+      let settled = false;
+      const waitPromise = sessions
+        .waitForJob(job.jobId, 0, undefined, "wait", 1_250)
+        .then((result) => {
+          settled = true;
+          return result;
+        });
+
+      await vi.advanceTimersByTimeAsync(1_249);
+      expect(settled).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toBe(true);
+      expect((await waitPromise)?.status).toBe("running");
     } finally {
       vi.useRealTimers();
     }

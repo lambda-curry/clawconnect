@@ -6,6 +6,7 @@ import {
 } from "./agent-registry.ts";
 import { SERVER_VERSION, buildSha, toolsetVersion } from "./build-info.ts";
 import type { GatewayPool } from "./gateway-pool.ts";
+import type { CheckWaitBounds } from "./session.ts";
 import { getMemory, listCollections, searchMemory } from "./memory.ts";
 import {
   buildCheckTaskStructuredContent,
@@ -81,6 +82,8 @@ export interface CapabilityContext {
   identity: Identity;
   /** "wait" for agentic clients, "poll" for live progress UIs. */
   defaultCheckMode: CheckMode;
+  /** Optional transport-specific check_task wait bounds (clamped alongside env caps). */
+  checkWaitBounds?: CheckWaitBounds;
   /**
    * Protocol era and revision as the TRANSPORT observed them for the CURRENT
    * request — never a constant, and a thunk rather than a value because a
@@ -130,6 +133,8 @@ export interface Capability {
 /** Per-call facts a transport lifts off the request; never a tool argument. */
 export interface CallContext {
   signal?: AbortSignal;
+  /** Opaque transport request id, when supplied by an HTTP caller. */
+  requestId?: string;
   /** Extension ids the client declared in this request's own capabilities (2026-07-28 envelope). */
   clientExtensions?: readonly string[];
 }
@@ -557,6 +562,8 @@ completed_no_summary and error are terminal — report them. Rarely, a long tool
           knownLogCount: num(args.knownLogCount) ?? 0,
           mode: (str(args.mode) as CheckMode | undefined) ?? ctx.defaultCheckMode,
           waitMs: num(args.waitMs),
+          waitBounds: ctx.checkWaitBounds,
+          requestId: opts?.requestId,
           signal: opts?.signal,
         });
         if (!result.found) {

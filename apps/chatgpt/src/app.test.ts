@@ -1,11 +1,16 @@
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { createServer, request as httpRequest, type Server } from "node:http";
+import { createConnection } from "node:net";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createApp, checkTaskText } from "./app.ts";
-import { AgentSessionRuntimeRegistry } from "@clawconnect/core";
-import type { AgentRegistry, JobSnapshot } from "@clawconnect/core";
+import { createApp, checkTaskText, type HttpTelemetryEvent } from "./app.ts";
+import {
+  AgentSessionRuntimeRegistry,
+  setTelemetrySink,
+  type TelemetryEvent,
+} from "@clawconnect/core";
+import type { AgentRegistry, CheckWaitBounds, JobSnapshot } from "@clawconnect/core";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 
 /**
@@ -47,6 +52,8 @@ async function startTestApp(
     widgetHtmlPath?: string;
     registry?: AgentRegistry;
     authPass?: string;
+    checkWait?: CheckWaitBounds;
+    onHttpTelemetry?: (event: HttpTelemetryEvent) => void;
   } = {},
 ) {
   if (opts.widgetEnabled) process.env.ENABLE_CHATGPT_UI_WIDGET = "true";
@@ -62,10 +69,12 @@ async function startTestApp(
   const { requestListener, pool } = createApp(opts.registry ?? fakeRegistry(), {
     widgetHtmlPath: opts.widgetHtmlPath,
     jobStoreDir,
+    checkWait: opts.checkWait,
+    onHttpTelemetry: opts.onHttpTelemetry,
   });
   const server = createServer(requestListener);
   servers.push(server);
-  await new Promise<void>((resolve) => server.listen(0, resolve));
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   if (address === null || typeof address === "string")
     throw new Error("expected a bound TCP address");
@@ -621,19 +630,21 @@ describe("check_task model-facing text carries the resume cursor", () => {
     };
   }
 
-  it("a running response tells the caller which knownLogCount to send back", () => {
-    expect(checkTaskText(runningSnapshot(), false)).toBe(
-      "Still running. Poll again with knownLogCount=17.",
-    );
+  it("a running response tells the caller the jobId, knownLogCount, and safe handoff guidance", () => {
+    const text = checkTaskText(runningSnapshot(), false);
+    expect(text).toContain("Still running (job job-1).");
+    expect(text).toContain('check_task(jobId="job-1", knownLogCount=17)');
+    expect(text).toContain("do not resubmit run_task");
   });
 
-  it("a late-recovery response carries the cursor too", () => {
+  it("a late-recovery response carries the jobId, cursor, and handoff guidance too", () => {
     const snapshot = runningSnapshot({
       recovery: { reason: "no_live_final_text", startedAt: 1000, idleTimeoutMs: 1, hardCapMs: 2 },
     });
-    expect(checkTaskText(snapshot, false)).toBe(
-      "Recovering late transcript final text. Poll again with knownLogCount=17.",
-    );
+    const text = checkTaskText(snapshot, false);
+    expect(text).toContain("Recovering late transcript final text for job job-1.");
+    expect(text).toContain('check_task(jobId="job-1", knownLogCount=17)');
+    expect(text).toContain("do not resubmit run_task");
   });
 
   /**
@@ -669,7 +680,7 @@ describe("check_task model-facing text carries the resume cursor", () => {
     }
   });
 
-  it("a running response says nothing when the blocked attachment belongs to a different turn", () => {
+  it("a running response says nothing about a block when the attachment belongs to a different turn", () => {
     const text = checkTaskText(
       runningSnapshot({
         agentSession: {
@@ -683,7 +694,9 @@ describe("check_task model-facing text carries the resume cursor", () => {
       }),
       false,
     );
-    expect(text).toBe("Still running. Poll again with knownLogCount=17.");
+    expect(text).toContain("Still running (job job-1).");
+    expect(text).toContain('check_task(jobId="job-1", knownLogCount=17)');
+    expect(text).not.toContain("example-runtime/thr-abc123");
   });
 
   it("a terminal response is the result itself — no polling instructions appended", () => {
@@ -877,5 +890,538 @@ describe("X-ClawConnect-Event-Binding at the HTTP boundary", () => {
       expect(res.body).not.toContain(value);
       expect(logged).not.toContain(value);
     }
+  });
+});
+
+describe("bounded HTTP check_task lifecycle — short, long, yielded, and interrupted/resumed tasks", () => {
+  interface ControlledGateway {
+    chatCalls: number;
+    emitEvent: (event: { type: "lifecycle"; text: string }) => void;
+    emitRunId: (runId: string) => void;
+    emitYield: (runId: string) => void;
+    resolveChat: (reply: string) => void;
+  }
+
+  function attachControlledGateway(pool: ReturnType<typeof createApp>["pool"]): ControlledGateway {
+    const entry = pool.forAgent("test-agent");
+    let onEventCb: ((event: { type: "lifecycle"; text: string }) => void) | undefined;
+    let onRunIdCb: ((runId: string) => void) | undefined;
+    let onYieldCb: ((runId: string) => void) | undefined;
+    let resolvePending: ((reply: string) => void) | undefined;
+    const controller: ControlledGateway = {
+      chatCalls: 0,
+      emitEvent: (event) => onEventCb?.(event),
+      emitRunId: (runId) => onRunIdCb?.(runId),
+      emitYield: (runId) => onYieldCb?.(runId),
+      resolveChat: (reply) => resolvePending?.(reply),
+    };
+    entry.gateway.chat = (async (
+      _sessionKey: string,
+      _message: string,
+      _timeoutMs: number,
+      onEvent?: (event: any) => void,
+      onRunId?: (runId: string) => void,
+      _onTransport?: any,
+      options?: { onYield?: (runId: string) => void },
+    ) => {
+      controller.chatCalls += 1;
+      onEventCb = onEvent;
+      onRunIdCb = onRunId;
+      onYieldCb = options?.onYield;
+      onRunId?.(`run-${controller.chatCalls}`);
+      return await new Promise<string>((resolve) => {
+        resolvePending = resolve;
+      });
+    }) as typeof entry.gateway.chat;
+    return controller;
+  }
+
+  for (const era of ["legacy", "modern"] as const) {
+    it(`${era}: short task completes early inside the bounded wait with correlated requestId telemetry`, async () => {
+      const telemetry: HttpTelemetryEvent[] = [];
+      const coreTelemetry: TelemetryEvent[] = [];
+      setTelemetrySink((event) => coreTelemetry.push(event));
+      try {
+        const { url, pool } = await startTestApp({
+          widgetEnabled: true,
+          widgetHtmlPath: writeFixtureWidget("<html></html>"),
+          checkWait: { defaultWaitMs: 1_500, maxWaitMs: 1_500 },
+          onHttpTelemetry: (event) => telemetry.push(event),
+        });
+        const gw = attachControlledGateway(pool);
+        const client = era === "modern" ? await modernClient(url) : undefined;
+
+        const call = async (name: string, args: Record<string, unknown>) =>
+          client
+            ? await client.callTool({ name, arguments: args })
+            : (await rpc(url, "tools/call", { name, arguments: args })).result;
+
+        const run = await call("run_task", { task: "short synthetic task" });
+        const jobId = run.structuredContent.jobId as string;
+        const sessionKey = run.structuredContent.sessionKey as string;
+        expect(gw.chatCalls).toBe(1);
+
+        setTimeout(() => gw.resolveChat("short synthetic answer"), 100);
+        const t0 = Date.now();
+        const check = await call("check_task", { jobId, sessionKey });
+        const elapsed = Date.now() - t0;
+
+        expect(elapsed).toBeLessThan(1_000);
+        expect(check.structuredContent).toMatchObject({
+          jobId,
+          sessionKey,
+          status: "completed",
+          isTerminal: true,
+          continuePolling: false,
+          summary: "short synthetic answer",
+        });
+        expect(check.content[0].text).toBe("short synthetic answer");
+        expect(gw.chatCalls).toBe(1);
+
+        const checkTelemetry = telemetry.find((e) => e.tool === "check_task");
+        expect(checkTelemetry).toMatchObject({
+          era,
+          tool: "check_task",
+          effectiveWaitMs: 1_500,
+          delivered: true,
+          clientClosedEarly: false,
+          writableFinished: true,
+        });
+        expect(checkTelemetry?.headersMs).toBeGreaterThanOrEqual(0);
+        const coreCheck = coreTelemetry.find((e) => e.tool === "check_task");
+        expect(coreCheck).toMatchObject({
+          requestId: checkTelemetry?.reqId,
+          effectiveWaitMs: 1_500,
+          jobId,
+          terminalRetrieval: true,
+        });
+      } finally {
+        setTelemetrySink(undefined);
+      }
+    });
+
+    it(`${era}: long and yielded task respects bounded waits, preserves handoff text, blocks duplicates, and returns one final result`, async () => {
+      const telemetry: HttpTelemetryEvent[] = [];
+      const { url, pool } = await startTestApp({
+        widgetEnabled: true,
+        widgetHtmlPath: writeFixtureWidget("<html></html>"),
+        checkWait: { defaultWaitMs: 1_100, maxWaitMs: 1_100 },
+        onHttpTelemetry: (event) => telemetry.push(event),
+      });
+      const gw = attachControlledGateway(pool);
+      const client = era === "modern" ? await modernClient(url) : undefined;
+
+      const call = async (name: string, args: Record<string, unknown>) =>
+        client
+          ? await client.callTool({ name, arguments: args })
+          : (await rpc(url, "tools/call", { name, arguments: args })).result;
+
+      const run = await call("run_task", { task: "long synthetic task" });
+      const jobId = run.structuredContent.jobId as string;
+      const sessionKey = run.structuredContent.sessionKey as string;
+      expect(gw.chatCalls).toBe(1);
+
+      // Simulate an actual yielded turn (#45) without unrelated events beforehand.
+      gw.emitYield("run-1");
+      const liveJob = pool.forJob(jobId)!.sessions.getJob(jobId)!;
+      expect(liveJob.yieldedRunIds).toEqual(["run-1"]);
+
+      // 1) Omitted waitMs uses the bounded HTTP default (1100ms, never 45s).
+      const t1 = Date.now();
+      const first = await call("check_task", { jobId, sessionKey });
+      const elapsed1 = Date.now() - t1;
+      expect(elapsed1).toBeGreaterThanOrEqual(1_050);
+      expect(elapsed1).toBeLessThan(1_500);
+      expect(first.structuredContent).toMatchObject({
+        jobId,
+        status: "running",
+        isTerminal: false,
+        continuePolling: true,
+      });
+      const cursor1 = first.structuredContent.logCursor as number;
+      expect(cursor1).toBeGreaterThan(0);
+      expect(first.content[0].text).toContain(jobId);
+      expect(first.content[0].text).toContain(`knownLogCount=${cursor1}`);
+      expect(first.content[0].text).toContain("do not resubmit run_task");
+
+      // 2) Explicit oversized waitMs (120000ms) is clamped to the HTTP max (1100ms).
+      const t2 = Date.now();
+      const second = await call("check_task", {
+        jobId,
+        sessionKey,
+        knownLogCount: cursor1,
+        waitMs: 120_000,
+      });
+      const elapsed2 = Date.now() - t2;
+      expect(elapsed2).toBeGreaterThanOrEqual(1_050);
+      expect(elapsed2).toBeLessThan(1_500);
+      expect(second.structuredContent).toMatchObject({
+        jobId,
+        status: "running",
+        continuePolling: true,
+      });
+
+      // 3) Duplicate run_task on the same sessionKey is rejected — no duplicate execution.
+      const dup = await call("run_task", { task: "duplicate retry", sessionKey });
+      expect(dup.isError).toBe(true);
+      expect(gw.chatCalls).toBe(1);
+
+      // 4) A later turn checking after several prior polls still waits its full bounded window
+      //    (no job-global pollCount turn budget) and keeps continuePolling=true until terminal.
+      liveJob.pollCount = 5;
+      gw.emitRunId("run-2");
+      gw.emitEvent({ type: "lifecycle", text: "Resumed continuation run" });
+      expect(liveJob.parentRunId).toBe("run-2");
+      const t3 = Date.now();
+      const third = await call("check_task", {
+        jobId,
+        sessionKey,
+        knownLogCount: second.structuredContent.logCursor,
+      });
+      expect(Date.now() - t3).toBeGreaterThanOrEqual(1_050);
+      expect(third.structuredContent).toMatchObject({
+        jobId,
+        status: "running",
+        continuePolling: true,
+        pollCount: 6,
+      });
+
+      // 5) Continuation run finishes with the single complete answer.
+      gw.resolveChat("final answer after yield");
+      const finalCheck = await call("check_task", {
+        jobId,
+        sessionKey,
+        knownLogCount: third.structuredContent.logCursor,
+      });
+      expect(finalCheck.structuredContent).toMatchObject({
+        jobId,
+        status: "completed",
+        isTerminal: true,
+        continuePolling: false,
+        summary: "final answer after yield",
+      });
+      expect(finalCheck.content[0].text).toBe("final answer after yield");
+      expect(gw.chatCalls).toBe(1);
+
+      const checkEvents = telemetry.filter((e) => e.tool === "check_task");
+      expect(checkEvents).toHaveLength(4);
+      expect(checkEvents.every((e) => e.effectiveWaitMs === 1_100 && e.delivered)).toBe(true);
+    });
+
+    it(`${era}: interrupted check_task leaves work running, logs undelivered telemetry, and resumes to one complete result`, async () => {
+      const telemetry: HttpTelemetryEvent[] = [];
+      let resolveUndelivered: ((event: HttpTelemetryEvent) => void) | undefined;
+      const undeliveredSeen = new Promise<HttpTelemetryEvent>((resolve) => {
+        resolveUndelivered = resolve;
+      });
+      const { url, pool } = await startTestApp({
+        widgetEnabled: true,
+        widgetHtmlPath: writeFixtureWidget("<html></html>"),
+        checkWait: { defaultWaitMs: 3_000, maxWaitMs: 3_000 },
+        onHttpTelemetry: (event) => {
+          telemetry.push(event);
+          if (event.tool === "check_task" && !event.delivered) resolveUndelivered?.(event);
+        },
+      });
+      const gw = attachControlledGateway(pool);
+      const client = era === "modern" ? await modernClient(url) : undefined;
+
+      const call = async (name: string, args: Record<string, unknown>) =>
+        client
+          ? await client.callTool({ name, arguments: args })
+          : (await rpc(url, "tools/call", { name, arguments: args })).result;
+
+      const run = await call("run_task", { task: "task surviving client disconnect" });
+      const jobId = run.structuredContent.jobId as string;
+      const sessionKey = run.structuredContent.sessionKey as string;
+
+      // Signal deterministically as soon as waitForJob actually enters the wait.
+      const sessions = pool.forJob(jobId)!.sessions;
+      const origWait = sessions.waitForJob.bind(sessions);
+      let resolveEnteredWait: (() => void) | undefined;
+      const enteredWait = new Promise<void>((resolve) => {
+        resolveEnteredWait = resolve;
+      });
+      sessions.waitForJob = ((...args: Parameters<typeof origWait>) => {
+        resolveEnteredWait?.();
+        return origWait(...args);
+      }) as typeof origWait;
+
+      const abortController = new AbortController();
+      const interrupted = client
+        ? client.callTool(
+            { name: "check_task", arguments: { jobId, sessionKey, waitMs: 3_000 } },
+            { signal: abortController.signal },
+          )
+        : fetch(url, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Accept: "application/json, text/event-stream",
+            },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: ++rpcId,
+              method: "tools/call",
+              params: { name: "check_task", arguments: { jobId, sessionKey, waitMs: 3_000 } },
+            }),
+            signal: abortController.signal,
+          }).then((r) => r.text());
+
+      await enteredWait;
+      abortController.abort();
+      await expect(interrupted).rejects.toThrow(/abort/i);
+
+      const abortedTelemetry = await undeliveredSeen;
+      expect(abortedTelemetry).toMatchObject({
+        era,
+        tool: "check_task",
+        delivered: false,
+        clientClosedEarly: true,
+      });
+      if (era === "modern") {
+        expect(abortedTelemetry.headersMs).toBeUndefined();
+      }
+
+      // Backend work is still running — disconnect never cancelled it and never re-ran it.
+      expect(sessions.getJob(jobId)!.status).toBe("running");
+      expect(gw.chatCalls).toBe(1);
+
+      // Backend finishes after the interruption; both check_task and get_task retrieve the one result.
+      gw.resolveChat("complete answer after client disconnect");
+      const resumed = await call("check_task", { jobId, sessionKey });
+      expect(resumed.structuredContent).toMatchObject({
+        jobId,
+        status: "completed",
+        isTerminal: true,
+        continuePolling: false,
+        summary: "complete answer after client disconnect",
+      });
+      const fetched = await call("get_task", { taskId: jobId });
+      expect(fetched.structuredContent).toMatchObject({
+        jobId,
+        status: "completed",
+        summary: "complete answer after client disconnect",
+      });
+      expect(gw.chatCalls).toBe(1);
+      expect(telemetry.some((e) => e.tool === "check_task" && e.delivered)).toBe(true);
+    });
+  }
+
+  it("honors explicit shorter-than-cap HTTP waits and validates invalid checkWait options against env bounds", async () => {
+    const prevHttpMax = process.env.CLAWCONNECT_HTTP_CHECK_MAX_WAIT_MS;
+    const prevGlobalMax = process.env.CLAWCONNECT_CHECK_MAX_WAIT_MS;
+    try {
+      process.env.CLAWCONNECT_HTTP_CHECK_MAX_WAIT_MS = "1400";
+      process.env.CLAWCONNECT_CHECK_MAX_WAIT_MS = "45000";
+
+      const telemetry: HttpTelemetryEvent[] = [];
+      // Invalid checkWait values (0, NaN) must fall through to env/HTTP default, never disable the ceiling.
+      const { url, pool } = await startTestApp({
+        widgetEnabled: false,
+        checkWait: { defaultWaitMs: Number.NaN, maxWaitMs: 0 },
+        onHttpTelemetry: (event) => telemetry.push(event),
+      });
+      attachControlledGateway(pool);
+
+      const run = (await rpc(url, "tools/call", { name: "run_task", arguments: { task: "wait cap check" } }))
+        .result;
+      const jobId = run.structuredContent.jobId as string;
+
+      // Explicit wait shorter than the 1400ms HTTP env cap is respected as 1000ms.
+      const tShort = Date.now();
+      await rpc(url, "tools/call", {
+        name: "check_task",
+        arguments: { jobId, waitMs: 1_000 },
+      });
+      expect(Date.now() - tShort).toBeLessThan(1_350);
+
+      // Oversized wait clamps to the 1400ms HTTP env cap (not 45000ms or 120000ms).
+      const tCap = Date.now();
+      await rpc(url, "tools/call", {
+        name: "check_task",
+        arguments: { jobId, waitMs: 120_000 },
+      });
+      expect(Date.now() - tCap).toBeLessThan(1_900);
+
+      const checks = telemetry.filter((e) => e.tool === "check_task");
+      expect(checks).toHaveLength(2);
+      expect(checks[0]!.effectiveWaitMs).toBe(1_000);
+      expect(checks[1]!.effectiveWaitMs).toBe(1_400);
+    } finally {
+      if (prevHttpMax === undefined) delete process.env.CLAWCONNECT_HTTP_CHECK_MAX_WAIT_MS;
+      else process.env.CLAWCONNECT_HTTP_CHECK_MAX_WAIT_MS = prevHttpMax;
+      if (prevGlobalMax === undefined) delete process.env.CLAWCONNECT_CHECK_MAX_WAIT_MS;
+      else process.env.CLAWCONNECT_CHECK_MAX_WAIT_MS = prevGlobalMax;
+    }
+  });
+
+  it("guards toWebRequest failures: preserves 413 body-size errors and records interrupted uploads once", async () => {
+    const telemetry: HttpTelemetryEvent[] = [];
+    let resolveUploadAbort: ((event: HttpTelemetryEvent) => void) | undefined;
+    const uploadAbortSeen = new Promise<HttpTelemetryEvent>((resolve) => {
+      resolveUploadAbort = resolve;
+    });
+    const { url } = await startTestApp({
+      widgetEnabled: false,
+      onHttpTelemetry: (event) => {
+        telemetry.push(event);
+        if (event.clientClosedEarly && !event.delivered) resolveUploadAbort?.(event);
+      },
+    });
+
+    // 1) Oversized Content-Length triggers RequestBodyTooLargeError -> 413 + one failure record.
+    const tooLarge = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = httpRequest(
+        url,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json, text/event-stream",
+            "Content-Length": String(5 * 1024 * 1024),
+          },
+        },
+        (res) => {
+          let text = "";
+          res.setEncoding("utf8");
+          res.on("data", (chunk: string) => (text += chunk));
+          res.on("end", () => resolve({ status: res.statusCode ?? 0, body: text }));
+        },
+      );
+      req.on("error", reject);
+      req.write('{"jsonrpc":"2.0"}');
+    });
+    expect(tooLarge.status).toBe(413);
+    const largeEvents = telemetry.filter((e) => e.status === 413);
+    expect(largeEvents).toHaveLength(1);
+    expect(largeEvents[0]).toMatchObject({
+      status: 413,
+      delivered: false,
+      clientClosedEarly: false,
+      writableFinished: true,
+      bytesWritten: Buffer.byteLength(tooLarge.body, "utf8"),
+      errorCode: "RequestBodyTooLargeError",
+    });
+
+    // 2) Oversized chunked upload over keep-alive also returns 413 (never hangs).
+    const chunked413 = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = httpRequest(
+        url,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json, text/event-stream",
+            "Transfer-Encoding": "chunked",
+            Connection: "keep-alive",
+          },
+        },
+        (res) => {
+          let text = "";
+          res.setEncoding("utf8");
+          res.on("data", (chunk: string) => (text += chunk));
+          res.on("end", () => resolve({ status: res.statusCode ?? 0, body: text }));
+        },
+      );
+      req.on("error", reject);
+      const chunk = "a".repeat(64 * 1024);
+      req.write('{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"pad":"');
+      for (let i = 0; i < 65; i++) req.write(chunk);
+      req.end('"}}');
+    });
+    expect(chunked413.status).toBe(413);
+    const all413 = telemetry.filter((e) => e.status === 413);
+    expect(all413).toHaveLength(2);
+    expect(all413[1]).toMatchObject({
+      status: 413,
+      delivered: false,
+      clientClosedEarly: false,
+      writableFinished: true,
+      bytesWritten: Buffer.byteLength(chunked413.body, "utf8"),
+      errorCode: "RequestBodyTooLargeError",
+    });
+
+    // 3) Interrupted upload (socket reset mid-body) emits exactly one undelivered record without headersMs.
+    const parsed = new URL(url);
+    await new Promise<void>((resolve, reject) => {
+      const socket = createConnection({ host: parsed.hostname, port: Number(parsed.port) }, () => {
+        socket.write(
+          `POST ${parsed.pathname} HTTP/1.1\r\n` +
+            `Host: ${parsed.host}\r\n` +
+            `Content-Type: application/json\r\n` +
+            `Accept: application/json, text/event-stream\r\n` +
+            `Content-Length: 2048\r\n\r\n` +
+            `{"jsonrpc":"2.0"`,
+        );
+        setTimeout(() => {
+          socket.resetAndDestroy();
+          resolve();
+        }, 30);
+      });
+      socket.on("error", reject);
+    });
+
+    const abortedEvent = await uploadAbortSeen;
+    expect(abortedEvent).toMatchObject({
+      delivered: false,
+      clientClosedEarly: true,
+    });
+    expect(abortedEvent.headersMs).toBeUndefined();
+    expect(telemetry.filter((e) => e.clientClosedEarly && !e.delivered)).toHaveLength(1);
+  });
+
+  it("isolates sync-throwing and async-rejecting onHttpTelemetry sinks from the HTTP request lifecycle", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const syncApp = await startTestApp({
+        widgetEnabled: false,
+        onHttpTelemetry: () => {
+          throw new Error("telemetry sync boom");
+        },
+      });
+      const syncResult = await rpc(syncApp.url, "tools/list");
+      expect(syncResult.error).toBeUndefined();
+      expect(syncResult.result.tools.length).toBeGreaterThan(0);
+
+      const asyncApp = await startTestApp({
+        widgetEnabled: false,
+        onHttpTelemetry: (() => Promise.reject(new Error("telemetry async boom"))) as unknown as (
+          event: HttpTelemetryEvent,
+        ) => void,
+      });
+      const asyncResult = await rpc(asyncApp.url, "tools/list");
+      expect(asyncResult.error).toBeUndefined();
+      expect(asyncResult.result.tools.length).toBeGreaterThan(0);
+
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("sanitizes untrusted Mcp-Method header values to unknown before telemetry and logging", async () => {
+    const telemetry: HttpTelemetryEvent[] = [];
+    const secret = "example-secret-token-value";
+    const { url } = await startTestApp({
+      widgetEnabled: false,
+      onHttpTelemetry: (event) => telemetry.push(event),
+    });
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        "Mcp-Method": `/mcp?pass=${secret}`,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: ++rpcId, method: "tools/list", params: {} }),
+    });
+    expect(res.status).toBe(200);
+    expect(telemetry).toHaveLength(1);
+    expect(telemetry[0]!.mcpMethod).toBe("unknown");
+    expect(JSON.stringify(telemetry[0])).not.toContain(secret);
   });
 });

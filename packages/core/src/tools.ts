@@ -4,6 +4,7 @@ import {
   type BlockedDelegation,
 } from "./agent-session.ts";
 import { GatewayPool } from "./gateway-pool.ts";
+import { resolveWaitMs } from "./session.ts";
 import { buildCheckTaskStructuredContent } from "./structured-content.ts";
 import { recordTelemetry } from "./telemetry.ts";
 import type {
@@ -228,13 +229,16 @@ function resolvePoolEntry(
  */
 export async function checkTask(pool: GatewayPool, opts: CheckTaskOpts): Promise<CheckTaskResult> {
   const start = Date.now();
+  const effectiveWaitMs = resolveWaitMs(opts.waitMs, opts.waitBounds);
   const entry = resolvePoolEntry(pool, opts);
   if (!entry) {
     recordTelemetry({
       tool: "check_task",
+      ...(opts.requestId ? { requestId: opts.requestId } : {}),
       jobId: opts.jobId,
       sessionKey: opts.sessionKey,
       requestedWaitMs: opts.waitMs,
+      effectiveWaitMs,
       status: "not_found",
       durationMs: Date.now() - start,
     });
@@ -248,14 +252,17 @@ export async function checkTask(pool: GatewayPool, opts: CheckTaskOpts): Promise
     opts.mode ?? "poll",
     opts.waitMs,
     opts.signal,
+    opts.waitBounds,
   );
   if (!job) {
     recordTelemetry({
       tool: "check_task",
+      ...(opts.requestId ? { requestId: opts.requestId } : {}),
       jobId: opts.jobId,
       sessionKey: opts.sessionKey,
       agent: entry.agent.id,
       requestedWaitMs: opts.waitMs,
+      effectiveWaitMs,
       status: "not_found",
       durationMs: Date.now() - start,
     });
@@ -273,12 +280,14 @@ export async function checkTask(pool: GatewayPool, opts: CheckTaskOpts): Promise
   };
   recordTelemetry({
     tool: "check_task",
+    ...(opts.requestId ? { requestId: opts.requestId } : {}),
     jobId: job.jobId,
     taskId: job.jobId,
     sessionKey: job.sessionKey,
     agent: entry.agent.id,
     pollCount: job.pollCount,
     requestedWaitMs: opts.waitMs,
+    effectiveWaitMs,
     status: job.status,
     durationMs: Date.now() - start,
     terminalRetrieval: isTerminal,

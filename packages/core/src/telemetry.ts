@@ -12,6 +12,8 @@
 export type TelemetryEvent = {
   ts: number;
   tool: "run_task" | "check_task" | "get_task" | "list_tasks" | "cancel_task";
+  /** Opaque transport request id, when supplied by an HTTP caller for delivery correlation. */
+  requestId?: string;
   jobId?: string;
   taskId?: string;
   sessionKey?: string;
@@ -20,6 +22,8 @@ export type TelemetryEvent = {
   pollCount?: number;
   /** check_task: the caller-requested waitMs, before clamping. */
   requestedWaitMs?: number;
+  /** check_task: the clamped waitMs actually applied for this wait. */
+  effectiveWaitMs?: number;
   /** Returned job/task status (e.g. "running", "completed", "error"). */
   status?: string;
   /** Wall-clock time this tool call took, in ms — for check_task this includes any wait. */
