@@ -1402,4 +1402,26 @@ describe("bounded HTTP check_task lifecycle — short, long, yielded, and interr
       process.off("unhandledRejection", onUnhandled);
     }
   });
+
+  it("sanitizes untrusted Mcp-Method header values to unknown before telemetry and logging", async () => {
+    const telemetry: HttpTelemetryEvent[] = [];
+    const secret = "example-secret-token-value";
+    const { url } = await startTestApp({
+      widgetEnabled: false,
+      onHttpTelemetry: (event) => telemetry.push(event),
+    });
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        "Mcp-Method": `/mcp?pass=${secret}`,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: ++rpcId, method: "tools/list", params: {} }),
+    });
+    expect(res.status).toBe(200);
+    expect(telemetry).toHaveLength(1);
+    expect(telemetry[0]!.mcpMethod).toBe("unknown");
+    expect(JSON.stringify(telemetry[0])).not.toContain(secret);
+  });
 });

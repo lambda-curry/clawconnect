@@ -61,6 +61,30 @@ const DEFAULT_JOB_STORE_DIR = join(__dirname, "..", ".job-store");
 export const DEFAULT_HTTP_CHECK_WAIT_MS = 20_000;
 export const DEFAULT_HTTP_CHECK_MAX_WAIT_MS = 20_000;
 
+const KNOWN_MCP_METHODS = new Set([
+  "initialize",
+  "notifications/initialized",
+  "ping",
+  "server/discover",
+  "tools/list",
+  "tools/call",
+  "resources/list",
+  "resources/read",
+  "resources/templates/list",
+  "prompts/list",
+  "prompts/get",
+  "events/list",
+  "events/stream",
+  "subscriptions/listen",
+  "logging/setLevel",
+]);
+
+function sanitizeMcpMethod(raw: string | string[] | null | undefined): string {
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  const trimmed = value?.trim();
+  return trimmed && KNOWN_MCP_METHODS.has(trimmed) ? trimmed : "unknown";
+}
+
 function readPositiveEnvMs(name: string): number | undefined {
   const raw = process.env[name];
   if (!raw) return undefined;
@@ -616,7 +640,7 @@ export function createApp(registry: AgentRegistry, opts: CreateAppOptions = {}):
     // the body before this factory runs, so it names the request's method.
     const method =
       ctx.era === "modern" ? (ctx.requestInfo?.headers.get("mcp-method") ?? undefined) : undefined;
-    if (requestTrace && method) requestTrace.mcpMethod = method;
+    if (requestTrace && method) requestTrace.mcpMethod = sanitizeMcpMethod(method);
     const events = taskEvents?.extensionFor({ ...eventsRequest, ...(method ? { method } : {}) });
 
     const server = new McpServer(
@@ -824,7 +848,7 @@ export function createApp(registry: AgentRegistry, opts: CreateAppOptions = {}):
         requestAbort.abort();
       });
 
-      const headerMethod = String(req.headers["mcp-method"] ?? "unknown");
+      const headerMethod = sanitizeMcpMethod(req.headers["mcp-method"]);
       console.log(`[mcp] req=${reqId} ${req.method} method=${headerMethod}`);
 
       const emitHttpTelemetry = (event: HttpTelemetryEvent) => {
