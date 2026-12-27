@@ -1,5 +1,12 @@
 export { OpenClawGateway } from "./gateway.ts";
-export { SessionManager } from "./session.ts";
+export {
+  SessionManager,
+  resolveWaitMs,
+  DEFAULT_CHECK_WAIT_MS,
+  MIN_CHECK_WAIT_MS,
+  MAX_CHECK_WAIT_MS,
+} from "./session.ts";
+export type { CheckWaitBounds } from "./session.ts";
 export { GatewayPool } from "./gateway-pool.ts";
 export { JsonFileJobStore } from "./job-store.ts";
 export type { JobStore, PersistedJob } from "./job-store.ts";

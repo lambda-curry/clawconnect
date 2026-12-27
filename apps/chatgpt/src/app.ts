@@ -1,17 +1,19 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { finished } from "node:stream/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Hono } from "hono";
 import { McpServer, createMcpHandler, isJsonContentType } from "@modelcontextprotocol/server";
 import type { AuthInfo, McpRequestContext } from "@modelcontextprotocol/server";
 import { toWebRequest } from "@modelcontextprotocol/node";
-import { GatewayPool, buildCapabilities } from "@clawconnect/core";
+import { GatewayPool, buildCapabilities, resolveWaitMs } from "@clawconnect/core";
 import { registerCapability } from "@clawconnect/mcp";
 import type {
   AgentRegistry,
   AgentSessionRuntimeRegistry,
+  CheckWaitBounds,
   ContinuationState,
   Identity,
   JobSnapshot,
@@ -25,7 +27,7 @@ import {
   UI_RESOURCE_MIME_TYPE,
 } from "./ui-meta.js";
 
-import { streamResponseBody } from "./http-stream.js";
+import { streamResponseBody, type StreamResponseMetrics } from "./http-stream.js";
 import {
   EVENT_BINDING_HEADER,
   eventBindingOf,
@@ -44,6 +46,63 @@ const WIDGET_URI = "ui://clawconnect/task-center-v3.html";
 // One JSON file per agent (see GatewayPool/JsonFileJobStore) — outside dist/
 // and src/ so a build never touches it.
 const DEFAULT_JOB_STORE_DIR = join(__dirname, "..", ".job-store");
+
+/**
+ * Bounded HTTP check_task wait defaults.
+ *
+ * Remote HTTP MCP clients (and intermediary proxies) tolerate short waits
+ * reliably while long 45s+ silent waits and multi-minute chains drop the
+ * client turn even when the backend task finishes cleanly. Keeping each HTTP
+ * check_task wait bounded at 20s preserves early return on terminal completion
+ * while giving the caller clean handoff points on longer work. Override via
+ * CLAWCONNECT_HTTP_CHECK_WAIT_MS / CLAWCONNECT_HTTP_CHECK_MAX_WAIT_MS (or the
+ * stricter global CLAWCONNECT_CHECK_* env vars).
+ */
+export const DEFAULT_HTTP_CHECK_WAIT_MS = 20_000;
+export const DEFAULT_HTTP_CHECK_MAX_WAIT_MS = 20_000;
+
+function readPositiveEnvMs(name: string): number | undefined {
+  const raw = process.env[name];
+  if (!raw) return undefined;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : undefined;
+}
+
+function positiveFiniteMs(value: number | undefined): number | undefined {
+  return value !== undefined && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+/**
+ * Sanitized per-request HTTP delivery record. Structurally excludes request
+ * URLs, credentials, prompts, arguments, and assistant outputs.
+ */
+export interface HttpTelemetryEvent {
+  ts: number;
+  reqId: string;
+  httpMethod: string;
+  mcpMethod: string;
+  era?: "legacy" | "modern";
+  tool?: string;
+  effectiveWaitMs?: number;
+  status: number;
+  delivered: boolean;
+  clientClosedEarly: boolean;
+  writableFinished: boolean;
+  /** Elapsed ms until response headers were actually written; omitted if headers were never sent. */
+  headersMs?: number;
+  firstWriteMs?: number;
+  durationMs: number;
+  bytesWritten: number;
+  errorCode?: string;
+}
+
+interface RequestTrace {
+  reqId: string;
+  era?: "legacy" | "modern";
+  mcpMethod?: string;
+  tool?: string;
+  effectiveWaitMs?: number;
+}
 
 export interface CreateAppOptions {
   /** Path to the built, self-contained widget HTML. Overridable so tests don't depend on a real build having run. */
@@ -65,6 +124,14 @@ export interface CreateAppOptions {
    * transcript recovery.
    */
   taskEvents?: TaskEventsOptions | false;
+  /**
+   * HTTP check_task wait bounds. Defaults to 20s default / 20s max (or
+   * CLAWCONNECT_HTTP_CHECK_WAIT_MS / CLAWCONNECT_HTTP_CHECK_MAX_WAIT_MS),
+   * further clamped by any stricter CLAWCONNECT_CHECK_* env vars.
+   */
+  checkWait?: CheckWaitBounds;
+  /** Optional sink for sanitized HTTP request delivery telemetry (used in tests or custom loggers). */
+  onHttpTelemetry?: (event: HttpTelemetryEvent) => void;
 }
 
 export interface App {
@@ -93,14 +160,19 @@ export function checkTaskText(snapshot: JobSnapshot, isTerminal: boolean): strin
     return summary && summary !== blocked ? `${blocked}\n\n${summary}` : blocked;
   }
   // A running turn whose delegated session is already waiting on a human.
-  // "Still running. Poll again." is true and useless here — polling is exactly
-  // what will not move it — so the notice leads instead.
+  // "Still running." is true and useless here — polling is exactly what will
+  // not move it — so the notice leads instead.
   const blocked = blockedDelegation(snapshot);
-  const resume = `Poll again with knownLogCount=${snapshot.logCursor}.`;
-  if (blocked) return `${blocked.notice} ${resume}`;
+  if (blocked) {
+    return `${blocked.notice} Resume later with check_task(jobId="${snapshot.jobId}", knownLogCount=${snapshot.logCursor}).`;
+  }
+  const handoff =
+    `To keep waiting, call check_task(jobId="${snapshot.jobId}", knownLogCount=${snapshot.logCursor}). ` +
+    `After 2-3 waits in one reply, tell the user job ${snapshot.jobId} is still running in the background ` +
+    `(do not resubmit run_task) so they can check back later.`;
   return snapshot.recovery
-    ? `Recovering late transcript final text. ${resume}`
-    : `Still running. ${resume}`;
+    ? `Recovering late transcript final text for job ${snapshot.jobId}. ${handoff}`
+    : `Still running (job ${snapshot.jobId}). ${handoff}`;
 }
 
 /**
@@ -458,6 +530,7 @@ export function createApp(registry: AgentRegistry, opts: CreateAppOptions = {}):
   function authInfoFor(
     caller: { identity: Identity; credentialId?: string },
     eventBindingId?: string,
+    requestTrace?: RequestTrace,
   ): AuthInfo {
     const { identity, credentialId } = caller;
     return {
@@ -470,6 +543,7 @@ export function createApp(registry: AgentRegistry, opts: CreateAppOptions = {}):
         identity,
         ...(credentialId ? { credentialId } : {}),
         ...(eventBindingId ? { eventBindingId } : {}),
+        ...(requestTrace ? { requestTrace } : {}),
       },
     };
   }
@@ -513,6 +587,17 @@ export function createApp(registry: AgentRegistry, opts: CreateAppOptions = {}):
     get_session: buildAppCallableMeta(WIDGET_ENABLED),
   };
 
+  const httpCheckWait: CheckWaitBounds = {
+    defaultWaitMs:
+      positiveFiniteMs(opts.checkWait?.defaultWaitMs) ??
+      readPositiveEnvMs("CLAWCONNECT_HTTP_CHECK_WAIT_MS") ??
+      DEFAULT_HTTP_CHECK_WAIT_MS,
+    maxWaitMs:
+      positiveFiniteMs(opts.checkWait?.maxWaitMs) ??
+      readPositiveEnvMs("CLAWCONNECT_HTTP_CHECK_MAX_WAIT_MS") ??
+      DEFAULT_HTTP_CHECK_MAX_WAIT_MS,
+  };
+
   // ── The one server factory, serving both eras ─────────────────────────────
 
   function createHttpMcpServer(ctx: McpRequestContext): McpServer {
@@ -523,12 +608,15 @@ export function createApp(registry: AgentRegistry, opts: CreateAppOptions = {}):
     const identity = (ctx.authInfo?.extra?.identity as Identity | undefined) ?? { user: null };
     const credentialId = ctx.authInfo?.extra?.credentialId as string | undefined;
     const bindingId = ctx.authInfo?.extra?.eventBindingId as string | undefined;
+    const requestTrace = ctx.authInfo?.extra?.requestTrace as RequestTrace | undefined;
+    if (requestTrace) requestTrace.era = ctx.era;
     const extensions = buildExtensionsCapability(WIDGET_ENABLED);
     const eventsRequest = { era: ctx.era, identity, credentialId, url: requestUrl };
     // Modern-era only: the SDK has already cross-checked Mcp-Method against
     // the body before this factory runs, so it names the request's method.
     const method =
       ctx.era === "modern" ? (ctx.requestInfo?.headers.get("mcp-method") ?? undefined) : undefined;
+    if (requestTrace && method) requestTrace.mcpMethod = method;
     const events = taskEvents?.extensionFor({ ...eventsRequest, ...(method ? { method } : {}) });
 
     const server = new McpServer(
@@ -539,7 +627,7 @@ export function createApp(registry: AgentRegistry, opts: CreateAppOptions = {}):
       {
         capabilities: { resources: {}, ...(extensions ? { extensions: extensions as never } : {}) },
         instructions:
-          "Use run_task to delegate work, then check_task until continuePolling is false.",
+          "Use run_task to delegate work, then call check_task to wait for the result. If a task is still running after 2-3 waits in one reply, tell the user it is still running in the background and give them the jobId so they can check back later; never resubmit a duplicate run_task.",
         ...(events ? { extensions: [events] } : {}),
       },
     );
@@ -556,6 +644,7 @@ export function createApp(registry: AgentRegistry, opts: CreateAppOptions = {}):
       // widget's live progress comes from get_task/list_tasks, which are the
       // app-callable tools, not from check_task.
       defaultCheckMode: "wait",
+      checkWaitBounds: httpCheckWait,
       protocol: () => ({
         // The SDK's own classification of this serving unit — not a guess.
         era: ctx.era,
@@ -586,7 +675,28 @@ export function createApp(registry: AgentRegistry, opts: CreateAppOptions = {}):
 
     for (const capability of capabilities) {
       const meta = TOOL_META[capability.name];
-      registerCapability(server, capability, {
+      const instrumentedCapability = requestTrace
+        ? {
+            ...capability,
+            handler: (
+              args: Record<string, unknown>,
+              callOpts?: Parameters<typeof capability.handler>[1],
+            ) => {
+              requestTrace.mcpMethod = "tools/call";
+              requestTrace.tool = capability.name;
+              if (capability.name === "check_task") {
+                const rawWait = args.waitMs;
+                const parsedWait =
+                  rawWait === undefined || rawWait === null || rawWait === ""
+                    ? undefined
+                    : Number(rawWait);
+                requestTrace.effectiveWaitMs = resolveWaitMs(parsedWait, httpCheckWait);
+              }
+              return capability.handler(args, { ...callOpts, requestId: requestTrace.reqId });
+            },
+          }
+        : capability;
+      registerCapability(server, instrumentedCapability, {
         ...(meta && Object.keys(meta).length > 0 ? { meta } : {}),
         renderText: CHATGPT_TEXT[capability.name],
       });
@@ -699,22 +809,174 @@ export function createApp(registry: AgentRegistry, opts: CreateAppOptions = {}):
         return;
       }
 
+      const reqId = randomBytes(4).toString("hex");
+      const startedAt = Date.now();
+      const requestTrace: RequestTrace = { reqId };
       const requestAbort = new AbortController();
-      req.once("aborted", () => requestAbort.abort());
-      res.once("close", () => requestAbort.abort());
-      const webRequest = await toWebRequest(req, undefined, { signal: requestAbort.signal });
-
-      console.log(`[mcp] ${req.method} method=${String(req.headers["mcp-method"] ?? "unknown")}`);
-
-      const webResponse = await mcpHandler.fetch(webRequest, {
-        authInfo: authInfoFor(caller, binding ? bindingIdOf(binding) : undefined),
+      let requestAborted = false;
+      let responseClosedEarly = false;
+      req.once("aborted", () => {
+        requestAborted = true;
+        requestAbort.abort();
       });
+      res.once("close", () => {
+        if (!res.writableFinished) responseClosedEarly = true;
+        requestAbort.abort();
+      });
+
+      const headerMethod = String(req.headers["mcp-method"] ?? "unknown");
+      console.log(`[mcp] req=${reqId} ${req.method} method=${headerMethod}`);
+
+      const emitHttpTelemetry = (event: HttpTelemetryEvent) => {
+        try {
+          void Promise.resolve(opts.onHttpTelemetry?.(event)).catch((sinkError: unknown) => {
+            console.error("[http-telemetry] sink failed:", sinkError);
+          });
+        } catch (sinkError: unknown) {
+          console.error("[http-telemetry] sink failed:", sinkError);
+        }
+        if (
+          !event.delivered ||
+          event.tool === "check_task" ||
+          event.tool === "run_task" ||
+          event.tool === "cancel_task"
+        ) {
+          console.error(`[http-telemetry] ${JSON.stringify(event)}`);
+        }
+        if (event.delivered) {
+          console.log(
+            `[mcp] req=${event.reqId} -> ${event.status} delivered=true dur=${event.durationMs}ms`,
+          );
+        } else {
+          console.log(
+            `[mcp] req=${event.reqId} -> ${event.status} delivered=false aborted=${event.clientClosedEarly} code=${event.errorCode ?? "closed"} dur=${event.durationMs}ms`,
+          );
+        }
+      };
+
+      let webResponse: Response;
+      try {
+        const webRequest = await toWebRequest(req, undefined, { signal: requestAbort.signal });
+        webResponse = await mcpHandler.fetch(webRequest, {
+          authInfo: authInfoFor(caller, binding ? bindingIdOf(binding) : undefined, requestTrace),
+        });
+      } catch (error: unknown) {
+        const errorCode =
+          (error as NodeJS.ErrnoException)?.code ?? (error as Error)?.name ?? "REQUEST_ERROR";
+        const explicitStatus =
+          typeof (error as { status?: unknown })?.status === "number"
+            ? (error as { status: number }).status
+            : undefined;
+        const hasExplicitHttpStatus =
+          explicitStatus !== undefined && explicitStatus >= 400 && explicitStatus < 600;
+        // Breaking out of `for await (chunk of req)` on a server-enforced 413
+        // can emit `req` "aborted" even though the response socket is still
+        // writable — only a closed response blocks sending an explicit 4xx/5xx.
+        const clientClosedEarly = hasExplicitHttpStatus
+          ? responseClosedEarly
+          : requestAborted || responseClosedEarly;
+        const status = hasExplicitHttpStatus ? explicitStatus : clientClosedEarly ? 499 : 500;
+        let headersMs: number | undefined;
+        let firstWriteMs: number | undefined;
+        let bytesWritten = 0;
+        if (!clientClosedEarly && !res.destroyed && !res.writableEnded) {
+          if (hasExplicitHttpStatus) req.resume();
+          const message =
+            status >= 400 && status < 500 && error instanceof Error
+              ? error.message
+              : "Internal error";
+          const rpcCode = status >= 400 && status < 500 ? -32000 : -32603;
+          const bodyText = JSON.stringify({
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: rpcCode, message },
+          });
+          const bodyBytes = Buffer.byteLength(bodyText, "utf8");
+          headersMs = Date.now() - startedAt;
+          res.writeHead(status, {
+            ...corsHeaders(req),
+            "Content-Type": "application/json",
+            ...(status === 413 ? { Connection: "close" } : {}),
+          });
+          firstWriteMs = Date.now() - startedAt;
+          const done = finished(res, { cleanup: true }).catch(() => {});
+          res.end(bodyText);
+          await done;
+          bytesWritten = bodyBytes;
+        }
+        const durationMs = Date.now() - startedAt;
+        emitHttpTelemetry({
+          ts: Date.now(),
+          reqId,
+          httpMethod: req.method ?? "UNKNOWN",
+          mcpMethod: requestTrace.mcpMethod ?? headerMethod,
+          ...(requestTrace.era ? { era: requestTrace.era } : {}),
+          ...(requestTrace.tool ? { tool: requestTrace.tool } : {}),
+          ...(requestTrace.effectiveWaitMs !== undefined
+            ? { effectiveWaitMs: requestTrace.effectiveWaitMs }
+            : {}),
+          status,
+          delivered: false,
+          clientClosedEarly: hasExplicitHttpStatus
+            ? responseClosedEarly
+            : requestAborted || responseClosedEarly,
+          writableFinished: res.writableFinished,
+          ...(headersMs !== undefined ? { headersMs } : {}),
+          ...(firstWriteMs !== undefined ? { firstWriteMs } : {}),
+          durationMs,
+          bytesWritten,
+          errorCode,
+        });
+        return;
+      }
+
       const headers = Object.fromEntries(webResponse.headers.entries());
-      res.writeHead(webResponse.status, { ...corsHeaders(req), ...headers });
-      await streamResponseBody(webResponse.body, res).catch((error: unknown) => {
-        console.error("[http] response stream failed:", error);
+      const streamMetrics: StreamResponseMetrics = { bytesWritten: 0 };
+      let headersMs: number | undefined;
+      let streamError: unknown;
+      let clientClosedEarly = requestAborted || responseClosedEarly;
+      if (!res.destroyed && !res.writableEnded) {
+        headersMs = Date.now() - startedAt;
+        res.writeHead(webResponse.status, { ...corsHeaders(req), ...headers });
+        await streamResponseBody(webResponse.body, res, streamMetrics).catch((error: unknown) => {
+          streamError = error;
+        });
+      } else {
+        clientClosedEarly = true;
+        await webResponse.body?.cancel().catch(() => {});
+      }
+      clientClosedEarly = clientClosedEarly || requestAborted || responseClosedEarly;
+      const durationMs = Date.now() - startedAt;
+      const writableFinished = res.writableFinished;
+      const delivered = !streamError && writableFinished && !clientClosedEarly;
+      const errorCode =
+        streamError !== undefined
+          ? ((streamError as NodeJS.ErrnoException)?.code ??
+            (streamError as Error)?.name ??
+            "STREAM_ERROR")
+          : undefined;
+      emitHttpTelemetry({
+        ts: Date.now(),
+        reqId,
+        httpMethod: req.method ?? "UNKNOWN",
+        mcpMethod: requestTrace.mcpMethod ?? headerMethod,
+        ...(requestTrace.era ? { era: requestTrace.era } : {}),
+        ...(requestTrace.tool ? { tool: requestTrace.tool } : {}),
+        ...(requestTrace.effectiveWaitMs !== undefined
+          ? { effectiveWaitMs: requestTrace.effectiveWaitMs }
+          : {}),
+        status: webResponse.status,
+        delivered,
+        clientClosedEarly,
+        writableFinished,
+        ...(headersMs !== undefined ? { headersMs } : {}),
+        ...(streamMetrics.firstWriteAt !== undefined
+          ? { firstWriteMs: streamMetrics.firstWriteAt - startedAt }
+          : {}),
+        durationMs,
+        bytesWritten: streamMetrics.bytesWritten,
+        ...(errorCode ? { errorCode } : {}),
       });
-      console.log(`[mcp] -> ${res.statusCode}`);
       return;
     }
 

@@ -58,6 +58,17 @@ function readEnvMs(name: string, fallbackMs: number): number {
   return Number.isFinite(n) && n > 0 ? n : fallbackMs;
 }
 
+function readOptionalEnvMs(name: string): number | undefined {
+  const raw = process.env[name];
+  if (!raw) return undefined;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : undefined;
+}
+
+function positiveFinite(value: number | undefined): number | undefined {
+  return value !== undefined && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
 function readEnvChars(name: string, fallbackChars: number): number {
   return readEnvMs(name, fallbackChars);
 }
@@ -76,9 +87,16 @@ const RECOVERY_TIMEOUT_MS = readEnvMs("CLAWCONNECT_RECOVERY_TIMEOUT_MS", 90 * 60
 // check_task's bounded-wait window (contract: docs/decisions/2026-07-27-task-
 // contract.md decision 4 — "default wait target is 45 seconds and callers may
 // override it"). Invalid/out-of-range waitMs values clamp rather than error.
-const DEFAULT_WAIT_MS = readEnvMs("CLAWCONNECT_CHECK_WAIT_MS", 45_000);
-const MIN_WAIT_MS = 1_000;
-const MAX_WAIT_MS = readEnvMs("CLAWCONNECT_CHECK_MAX_WAIT_MS", 120_000);
+export const DEFAULT_CHECK_WAIT_MS = 45_000;
+export const MIN_CHECK_WAIT_MS = 1_000;
+export const MAX_CHECK_WAIT_MS = 120_000;
+
+export interface CheckWaitBounds {
+  /** Default wait used when the caller omits waitMs (or passes a non-finite value). */
+  defaultWaitMs?: number;
+  /** Upper bound applied to BOTH omitted defaults and explicit waitMs values. Values below MIN_CHECK_WAIT_MS (1000ms) clamp up to the 1000ms floor. */
+  maxWaitMs?: number;
+}
 // "poll" mode's early-return wait: a lifecycle/recovery event always wakes
 // the wait immediately (it's a real state transition, never just cosmetic
 // tool chatter). A run of tool/tool-result-only activity instead has to
@@ -178,21 +196,64 @@ export function isEchoOfRecentEvent(logs: LogEntry[], event: GatewayEvent): bool
   return false;
 }
 
-function resolveWaitMs(requested: number | undefined): number {
-  if (requested === undefined || !Number.isFinite(requested)) return DEFAULT_WAIT_MS;
-  return Math.min(Math.max(requested, MIN_WAIT_MS), MAX_WAIT_MS);
+export function resolveWaitMs(
+  requested: number | undefined,
+  bounds?: CheckWaitBounds,
+): number {
+  const envDefault = readOptionalEnvMs("CLAWCONNECT_CHECK_WAIT_MS");
+  const envMax = readOptionalEnvMs("CLAWCONNECT_CHECK_MAX_WAIT_MS");
+  const boundMax = positiveFinite(bounds?.maxWaitMs);
+  const boundDefault = positiveFinite(bounds?.defaultWaitMs);
+  const maxMs = Math.max(
+    MIN_CHECK_WAIT_MS,
+    boundMax !== undefined && envMax !== undefined
+      ? Math.min(boundMax, envMax)
+      : (boundMax ?? envMax ?? MAX_CHECK_WAIT_MS),
+  );
+  const defaultMs =
+    boundDefault !== undefined && envDefault !== undefined
+      ? Math.min(boundDefault, envDefault)
+      : (boundDefault ?? envDefault ?? DEFAULT_CHECK_WAIT_MS);
+  const candidate = requested === undefined || !Number.isFinite(requested) ? defaultMs : requested;
+  return Math.min(Math.max(candidate, MIN_CHECK_WAIT_MS), maxMs);
 }
 
-function waitForPollInterval(signal?: AbortSignal): Promise<void> {
+function waitForPollInterval(signal?: AbortSignal, maxDelayMs = 500): Promise<void> {
   if (signal?.aborted) return Promise.resolve();
+  const delayMs = Math.max(0, Math.min(500, maxDelayMs));
   return new Promise((resolve) => {
     const done = () => {
       clearTimeout(timer);
       signal?.removeEventListener("abort", done);
       resolve();
     };
-    const timer = setTimeout(done, 500);
+    const timer = setTimeout(done, delayMs);
     signal?.addEventListener("abort", done, { once: true });
+  });
+}
+
+/**
+ * Bound a caller's wait on an already-started background promise by timeoutMs
+ * and signal without cancelling the underlying promise itself.
+ */
+function waitForPromiseWithDeadline(
+  promise: Promise<void>,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, Math.max(0, timeoutMs));
+    signal?.addEventListener("abort", finish, { once: true });
+    void promise.finally(finish);
   });
 }
 
@@ -3225,6 +3286,7 @@ export class SessionManager {
     mode: CheckMode = "poll",
     waitMs?: number,
     signal?: AbortSignal,
+    waitBounds?: CheckWaitBounds,
   ): Promise<Job | undefined> {
     this.paths.waitForJobCalls += 1;
     const job = this.resolveJob(jobId, sessionKey);
@@ -3235,6 +3297,7 @@ export class SessionManager {
       return undefined;
     }
     job.pollCount += 1;
+    const effectiveWaitMs = resolveWaitMs(waitMs, waitBounds);
     if (job.status !== "running") {
       // SFR-247 lazy recovery: the openclaw session is durable on the same
       // sessionKey even after restart, and the agent may eventually write a
@@ -3253,14 +3316,16 @@ export class SessionManager {
           job.status === "error" ||
           (this.provisionalOutcomes.has(job.jobId) && !this.recheckSettled.has(job.jobId)))
       ) {
-        await this.maybeRecoverTerminalJob(job);
+        // Bound THIS caller's wait by effectiveWaitMs and signal, while letting
+        // the best-effort lazy recheck finish independently in the background.
+        const recheck = this.maybeRecoverTerminalJob(job).catch(() => {});
+        await waitForPromiseWithDeadline(recheck, effectiveWaitMs, signal);
       }
       logDebug(
         `[waitForJob] job ${job.jobId.slice(0, 8)} already ${job.status}, logs=${logHead(job)}`,
       );
       return job;
     }
-    const effectiveWaitMs = resolveWaitMs(waitMs);
     logDebug(
       `[waitForJob] job ${job.jobId.slice(0, 8)} waiting mode=${mode} waitMs=${effectiveWaitMs} (known=${knownLogCount}, current=${logHead(job)})`,
     );
@@ -3271,7 +3336,9 @@ export class SessionManager {
     // always wakes immediately, undebounced. See COSMETIC_POLL_DEBOUNCE_MS.
     let cosmeticActivitySince: number | undefined;
     while (Date.now() < deadline && job.status === "running" && !signal?.aborted) {
-      await waitForPollInterval(signal);
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) break;
+      await waitForPollInterval(signal, remainingMs);
       if (signal?.aborted) break;
       // In "poll" mode: return early on new logs (live progress for widgets)
       // In "wait" mode: only return on terminal state or timeout (fewer round-trips for agentic use)
